@@ -109,14 +109,26 @@ export function upsertAccount(account: Account): { account: Account; replaced: b
   return { account, replaced: false };
 }
 
-/** Record fresh quota for several accounts in one write, keyed by account id. */
-export function saveQuota(snapshots: Map<string, QuotaBucket[]>, checkedAt: string): void {
+export type FreshAccessToken = { accessToken: string; expiresAt: number };
+
+/** Record fresh quota (and any refreshed access tokens) for several accounts in one write, keyed by account id. */
+export function saveQuota(
+  snapshots: Map<string, QuotaBucket[]>,
+  checkedAt: string,
+  tokens?: Map<string, FreshAccessToken>,
+): void {
   const store = readStore();
   for (const account of store.accounts) {
     const buckets = snapshots.get(account.id);
-    if (!buckets) continue;
-    account.quota = { models: buckets };
-    account.quotaCheckedAt = checkedAt;
+    if (buckets) {
+      account.quota = { models: buckets };
+      account.quotaCheckedAt = checkedAt;
+    }
+    const fresh = tokens?.get(account.id);
+    if (fresh) {
+      account.accessToken = fresh.accessToken;
+      account.expiresAt = fresh.expiresAt;
+    }
   }
   writeStore(store);
 }

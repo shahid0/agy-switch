@@ -48,10 +48,13 @@ export const agyKeychainBackupPath = () => join(storeDir(), "agy-cli-keychain.ba
 /** Where T3 Code keeps a profile for each Antigravity provider it has set up. */
 export const t3AcpRoot = () => join(home(), ".t3", "userdata", "providers", "antigravity");
 
+/** T3 Code's settings file, where Antigravity provider environment overrides live. */
+export const t3SettingsPath = () => join(home(), ".t3", "userdata", "settings.json");
+
 /**
- * T3 Code runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`
- * and sets SSH_CONNECTION, so agy skips the keychain and keeps the sign-in in
- * this folder's token file. Seen in T3 Code 0.1.12-nightly, 2026-11-20.
+ * T3 Code runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`.
+ * On macOS, agy keeps this sign-in in this folder's token file (instead of the
+ * shared keychain) when AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set on the provider.
  */
 export const t3AgyDir = (profile: string) => join(profile, "antigravity-acp");
 export const t3AgyTokenPath = (agyDir: string) => join(agyDir, AGY_TOKEN_FILE);

@@ -10,6 +10,7 @@ import {
   t3AgyDir,
   t3AgyTokenPath,
   t3LegacyTokenPath,
+  t3SettingsPath,
 } from "./paths.ts";
 import type { Account } from "./store.ts";
 
@@ -149,6 +150,48 @@ export function writeAgy(account: Account, saved: Account[]): void {
     }
   }
   writeSignInFile(agyTokenPath(), signIn);
+}
+
+type T3Settings = {
+  providerInstances?: Record<
+    string,
+    {
+      driver?: unknown;
+      enabled?: unknown;
+      environment?: Array<{ name?: unknown; value?: unknown }>;
+    }
+  >;
+};
+
+export type T3KeychainIsolation = "not_applicable" | "isolated" | "shared";
+
+const FORCE_FILE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
+/**
+ * On macOS, agy ignores SSH_CONNECTION whenever the login keychain is unlocked,
+ * so T3 Code shares the keychain with the agy CLI unless its Antigravity
+ * provider sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (or true).
+ */
+export function t3KeychainIsolation(): T3KeychainIsolation {
+  if (process.platform !== "darwin") return "not_applicable";
+  const settings = readJson<T3Settings>(t3SettingsPath());
+  const instances = settings?.providerInstances;
+  if (!instances || typeof instances !== "object") return "not_applicable";
+
+  const antigravity = Object.values(instances).filter(
+    (cfg) => cfg && typeof cfg === "object" && cfg.driver === "antigravity" && cfg.enabled !== false,
+  );
+  if (antigravity.length === 0) return "not_applicable";
+
+  const allIsolated = antigravity.every((cfg) => {
+    const env = Array.isArray(cfg.environment) ? cfg.environment : [];
+    const last = env.findLast((entry) => entry?.name === FORCE_FILE_ENV);
+    if (typeof last?.value !== "string") return false;
+    const v = last.value.trim().toLowerCase();
+    return v === "1" || v === "true";
+  });
+
+  return allIsolated ? "isolated" : "shared";
 }
 
 /** Open a URL in the user's default browser. */

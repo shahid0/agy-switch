@@ -1,4 +1,4 @@
-import type { Account, QuotaBucket } from "./store.ts";
+import type { Account, FreshAccessToken, QuotaBucket } from "./store.ts";
 
 // The daily endpoint first: its model list has every model agy runs use, Gemini
 // 4 Hydrogen included. The other one leaves Hydrogen out.
@@ -59,9 +59,9 @@ async function request(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-async function accessTokenFor(account: Account): Promise<string> {
+async function accessTokenFor(account: Account): Promise<{ accessToken: string; refreshed?: FreshAccessToken }> {
   if (account.accessToken && (account.expiresAt ?? 0) > Date.now() + 60_000) {
-    return account.accessToken;
+    return { accessToken: account.accessToken };
   }
   const res = await request("https://oauth2.googleapis.com/token", {
     method: "POST",
@@ -77,16 +77,22 @@ async function accessTokenFor(account: Account): Promise<string> {
     throw new Error("Google no longer accepts this account's sign-in. Sign in again with: agy-switch add");
   }
   if (!res.ok) throw new Error(`Google's sign-in service returned HTTP ${res.status}.`);
-  const body = (await res.json()) as { access_token: string };
-  return body.access_token;
+  const body = (await res.json()) as { access_token: string; expires_in?: number };
+  const ttl = typeof body.expires_in === "number" && Number.isFinite(body.expires_in) ? body.expires_in : 3600;
+  const expiresAt = Date.now() + Math.max(60, ttl - 60) * 1000;
+  return { accessToken: body.access_token, refreshed: { accessToken: body.access_token, expiresAt } };
 }
 
 /**
  * Read quota straight from Google: the limits from `retrieveUserQuotaSummary`,
  * and which models each group covers from `fetchAvailableModels`.
  */
-export async function probeQuota(account: Account): Promise<QuotaGroup[]> {
-  const accessToken = await accessTokenFor(account);
+export async function probeQuota(
+  account: Account,
+  onRefresh?: (token: FreshAccessToken) => void,
+): Promise<QuotaGroup[]> {
+  const { accessToken, refreshed } = await accessTokenFor(account);
+  if (refreshed) onRefresh?.(refreshed);
   const project = account.acpToken.project_id;
 
   const call = async (op: string, endpoint: string) => {

@@ -1,8 +1,8 @@
 # agy-switch for AI agents
 
 agy-switch switches the Google Antigravity account that T3 Code and the `agy`
-CLI use. T3 Code runs Gemini through the agy CLI but keeps a sign-in of its own,
-and a switch changes both.
+CLI use. T3 Code and the agy CLI are switched separately, and T3 Code is the
+default.
 It's there so you can keep working without the user, overnight too, when an
 account runs low on quota.
 
@@ -22,8 +22,9 @@ for Claude runs.
 
 1. Before a batch of runs, check the quota they use:
    `agy-switch pick --for <model> --json`.
-2. If the account in use (`active.agy: true`) can't cover the batch, switch to
-   the best candidate before you start (see Switch).
+2. If the account in use (`active.t3: true` for T3 Code runs, or
+   `active.agy: true` for agy CLI runs) can't cover the batch, switch to the
+   best candidate before you start (see Switch).
 3. If it runs low partway through, switch before you start the next run.
 4. If a run still stops on a quota limit, switch and run it again. When an
    image call fails on quota, record it with
@@ -42,7 +43,9 @@ terminal, the JSON comes on one line.
 | Find the account with the most quota | `agy-switch pick --json` |
 | Find the account with the most quota for one kind of run | `agy-switch pick --for hydrogen --json` |
 | See quota on every account | `agy-switch quota --json` |
-| Switch T3 Code and the agy CLI | `agy-switch switch <email> --json` |
+| Switch T3 Code (default) | `agy-switch switch <email> --json` |
+| Switch the agy CLI | `agy-switch switch <email> --cli --json` |
+| Switch both T3 Code and the agy CLI | `agy-switch switch <email> --both --json` |
 | Record that image generation ran out | `agy-switch ran-out image --resets-in <wait> --json` |
 | List saved accounts with live quota | `agy-switch list --json` |
 
@@ -137,21 +140,28 @@ images again.
 $ agy-switch switch ben@example.com --json
 {
   "switchedTo": "ben@example.com",
-  "target": "both",
-  "previous": {"t3": "dev@example.com", "agy": "dev@example.com"},
+  "target": "t3",
+  "previous": {"t3": "dev@example.com"},
   "note": "Sessions already running keep the account they started with. When one refreshes its sign-in, within the hour, it writes that account back. Before each batch, check agy-switch current, and switch again if it changed back."
 }
 ```
 
-- The default target is `both`: T3 Code, whose Gemini runs read a sign-in file
-  in its profile, and the agy CLI. `--target t3` or `--target agy` switches
-  only one.
+- The default target is `t3`: T3 Code only, leaving the agy CLI and other
+  Antigravity apps untouched. Pass `--cli` (or `--target cli` / `--target agy`)
+  to switch only the agy CLI, or `--both` (or `--target both`) to switch both.
+- On macOS, T3 Code's Antigravity provider needs
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` in `~/.t3/userdata/settings.json` so it
+  reads its own sign-in file instead of the shared macOS keychain. Without it,
+  `switch` returns `t3IsolationWarning` and `doctor` fails the `t3-isolation`
+  check.
 - `switch` refuses an account that can't run agents in T3 Code before it writes
   anything.
 - `switch` also carries over the newest unexpired remote MCP plugin sign-ins
   (such as Figma under `antigravity.plugins`) to the target account's scope,
   without overwriting a newer valid token already on the target or copying
   expired ones. When any are carried over, `--json` includes `carriedPlugins`.
+  The shared `credential-user-scope` file is only updated when switching the
+  agy CLI (`--cli` or `--both`).
 
 Then tell the user which account is now in use, which app changed and what it
 used before (`previous`), and the note.
@@ -247,8 +257,10 @@ different account without saying so.
   this, and no switch can prevent it. Before each batch, check agy-switch
   current, and switch again if it changed back.
 - **That T3 Code and the agy CLI share a sign-in.** T3 Code's Gemini runs read
-  a sign-in file in its own profile, not the agy CLI's keychain. For them, check
-  `t3` in agy-switch current.
+  a sign-in file in its own profile (when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+  is set on macOS), not the agy CLI's keychain. For T3 Code runs, check `t3` in
+  `agy-switch current` and switch with `agy-switch switch <email>`. For
+  terminal `agy` CLI runs, check `agy` and switch with `--cli`.
 - **That every account can run agents.** Check `canRunAgents`.
 - **That Google reports every limit.** It doesn't report image generation's own
   limit. See Which `--for` to use.

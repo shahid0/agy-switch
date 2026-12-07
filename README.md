@@ -3,8 +3,8 @@
 # agy-switch
 
 Switch the Google Antigravity account that T3 Code and the `agy` CLI use, with
-one command. T3 Code runs Gemini through the agy CLI, with a sign-in of its own.
-You can run it yourself or let an AI agent drive it.
+one command. T3 Code and the agy CLI are switched separately; T3 Code is the
+default. You can run it yourself or let an AI agent drive it.
 
 Switching by hand means signing in again in a browser and copying token files
 between folders. agy-switch keeps your accounts, reads their quota from Google,
@@ -28,10 +28,12 @@ agy-switch doctor
 ## Quick start
 
 ```sh
-agy-switch add                       # sign in with Google and save the account
-agy-switch list                      # saved accounts and their quota
-agy-switch pick                      # rank accounts by live quota
-agy-switch switch ben@example.com    # make T3 Code and the agy CLI use this account
+agy-switch add                              # sign in with Google and save the account
+agy-switch list                             # saved accounts and their quota
+agy-switch pick                             # rank accounts by live quota
+agy-switch switch ben@example.com           # switch T3 Code (default)
+agy-switch switch ben@example.com --cli     # switch the agy CLI
+agy-switch switch ben@example.com --both    # switch both
 ```
 
 ## Commands
@@ -42,7 +44,7 @@ agy-switch switch ben@example.com    # make T3 Code and the agy CLI use this acc
 | `list` | Lists saved accounts, their live quota left, and which can run agents |
 | `pick [--for <model>] [--all]` | Ranks accounts by live quota left. Doesn't switch |
 | `quota [<account>]` | Reads live quota for one account, or all of them |
-| `switch <account> [--target t3\|agy\|both]` | Makes T3 Code and the agy CLI use the account. `--target t3` or `agy` switches only one |
+| `switch <account> [--cli \| --both \| --target t3\|cli\|agy\|both]` | Switches T3 Code by default. Add `--cli` for the agy CLI, or `--both` for both |
 | `ran-out image [<account>] --resets-in <wait>` | Records that image generation ran out, which Google doesn't report. Default: the account T3 Code and the agy CLI use |
 | `add [--browser] [--timeout <seconds>]` | Signs in with Google and saves the account |
 | `remove <account>` | Deletes a saved account |
@@ -112,7 +114,7 @@ changes anything. To fix one, add it again with `agy-switch add`.
 | What | Where |
 | :-- | :-- |
 | Saved accounts and their sign-in tokens | `~/.agy-switch/accounts.json`, readable only by you (mode 0600) |
-| T3 Code sign-in, which its Gemini runs read | `~/.t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`. T3 Code runs agy with its own profile and keeps this sign-in in a file, not the keychain. Where T3 Code's old Antigravity server left an `acp_token.json` beside it, agy-switch keeps that in step too |
+| T3 Code sign-in, which its Gemini runs read | `~/.t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`. On macOS, set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on T3 Code's Antigravity provider in `~/.t3/userdata/settings.json` so it stays on this file instead of the shared keychain. Where T3 Code's old Antigravity server left an `acp_token.json` beside it, agy-switch keeps that in step too |
 | agy CLI sign-in | On macOS, the keychain item `gemini` / `antigravity`, which the CLI reads first. Then `~/.gemini/antigravity-cli/antigravity-oauth-token` |
 | Remote MCP plugin sign-ins | On macOS, `antigravity.plugins` keychain items (scoped per Google account), plus `plugin-secrets.json` where used. `switch` carries over the newest unexpired token to the target account |
 

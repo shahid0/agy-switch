@@ -301,12 +301,20 @@ function carryInSecretsFile(targetScope: string, now: number): { carried: string
   }
 }
 
+export type CarryPluginOAuthOptions = {
+  now?: number;
+  /** Whether to update the shared `credential-user-scope` file (only when switching CLI/shared Antigravity). */
+  updateUserScope?: boolean;
+};
+
 /**
  * Carry over the newest valid remote MCP plugin OAuth tokens (such as Figma)
  * to `account`'s Antigravity user scope across macOS Keychain and plugin-secrets.json.
  * Best-effort: never throws so a Google account switch isn't blocked by plugin auth.
  */
-export function carryPluginOAuth(account: Account, now = Date.now()): CarryPluginOAuthResult {
+export function carryPluginOAuth(account: Account, opts: CarryPluginOAuthOptions = {}): CarryPluginOAuthResult {
+  const now = opts.now ?? Date.now();
+  const updateUserScope = opts.updateUserScope ?? true;
   const targetScope = accountUserScope(account);
   if (!targetScope) return { carried: [] };
 
@@ -323,8 +331,8 @@ export function carryPluginOAuth(account: Account, now = Date.now()): CarryPlugi
   for (const name of file.carried) carried.add(name);
   warnings.push(...file.warnings);
 
-  // Keep Antigravity's saved scope in step so startup reads the new scope before CachedUserID resolves.
-  if (existsSync(antigravityConfigDir())) {
+  // Keep Antigravity's saved scope in step only when switching the shared CLI/Antigravity target.
+  if (updateUserScope && existsSync(antigravityConfigDir())) {
     try {
       writeAtomicPrivateFile(credentialUserScopePath(), targetScope);
     } catch {

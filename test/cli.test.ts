@@ -208,26 +208,62 @@ describe("commands", () => {
     expect(holder(t3File())).toBe("rt-ana");
   });
 
-  test("switch writes T3 Code and the agy CLI unless --target names one", async () => {
+  test("switch defaults to T3 Code only, and --cli / --both switch the agy CLI or both", async () => {
     await main(["switch", "ben", "--json"]);
-    expect(JSON.parse(printed[0])).toMatchObject({ switchedTo: "ben@example.com", target: "both" });
-    expect(holder(t3File())).toBe("rt-ben");
-    expect(holder(agyFile())).toBe("rt-ben");
-
-    await main(["switch", "ana", "--target", "t3", "--json"]);
-    expect(holder(t3File())).toBe("rt-ana");
-    expect(holder(agyFile())).toBe("rt-ben");
-  });
-
-  test("--target both writes T3 Code and the agy CLI, and reports what each used before", async () => {
-    await main(["switch", "ben", "--target", "both", "--json"]);
     expect(JSON.parse(printed[0])).toMatchObject({
       switchedTo: "ben@example.com",
+      target: "t3",
+      previous: { t3: "ana@example.com" },
+    });
+    expect(holder(t3File())).toBe("rt-ben");
+    expect(existsSync(agyFile())).toBe(false);
+    if (macOS) expect(readKeychain("gemini", "antigravity")).toBeNull();
+
+    await main(["switch", "ana", "--cli", "--json"]);
+    expect(JSON.parse(printed[1])).toMatchObject({
+      switchedTo: "ana@example.com",
+      target: "agy",
+      previous: { agy: null },
+    });
+    expect(holder(t3File())).toBe("rt-ben");
+    expect(holder(agyFile())).toBe("rt-ana");
+
+    await main(["switch", "ben", "--both", "--json"]);
+    expect(JSON.parse(printed[2])).toMatchObject({
+      switchedTo: "ben@example.com",
       target: "both",
-      previous: { t3: "ana@example.com", agy: null },
+      previous: { t3: "ben@example.com", agy: "ana@example.com" },
     });
     expect(holder(t3File())).toBe("rt-ben");
     expect(holder(agyFile())).toBe("rt-ben");
+  });
+
+  test("--target cli, --target agy, --target t3 and --target both work, and conflicting target flags fail with exit code 2", async () => {
+    await main(["switch", "ben", "--target", "cli", "--json"]);
+    expect(JSON.parse(printed[0])).toMatchObject({ switchedTo: "ben@example.com", target: "agy", previous: { agy: null } });
+    expect(holder(agyFile())).toBe("rt-ben");
+    expect(holder(t3File())).toBe("rt-ana");
+
+    await main(["switch", "ben", "--target", "both", "--json"]);
+    expect(JSON.parse(printed[1])).toMatchObject({
+      switchedTo: "ben@example.com",
+      target: "both",
+      previous: { t3: "ana@example.com", agy: "ben@example.com" },
+    });
+    expect(holder(t3File())).toBe("rt-ben");
+    expect(holder(agyFile())).toBe("rt-ben");
+
+    await main(["switch", "ana", "--cli", "--both", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[2]).error).toMatchObject({
+      code: "usage",
+      message: "Use only one of --t3, --cli, --both or --target.",
+    });
+
+    process.exitCode = 0;
+    await main(["switch", "ana", "--cli", "--target", "t3", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[3]).error.code).toBe("usage");
   });
 
   test("switch signs T3 Code's Gemini runs in through the token file agy reads in its profile, even when there's none yet", async () => {
@@ -282,6 +318,50 @@ describe("commands", () => {
       ok: true,
       detail: "Uses ana@example.com (1 sign-in file under ~/.t3/userdata/providers/antigravity)",
     });
+  });
+
+  test.skipIf(!macOS)("doctor and switch warn when T3 Code's Antigravity provider lacks AGY_CLI_FORCE_FILE_TOKEN_STORAGE", async () => {
+    const settingsPath = join(home, ".t3/userdata/settings.json");
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({ providerInstances: { agy: { driver: "antigravity", enabled: true } } }),
+    );
+    const isoCheck = () => JSON.parse(printed.at(-1)!).checks.find((c: { name: string }) => c.name === "t3-isolation");
+
+    await main(["doctor", "--json"]);
+    expect(process.exitCode).toBe(1);
+    expect(isoCheck()).toMatchObject({
+      name: "t3-isolation",
+      ok: false,
+      detail: expect.stringContaining("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"),
+    });
+
+    process.exitCode = 0;
+    await main(["switch", "ben", "--json"]);
+    expect(JSON.parse(printed.at(-1)!).t3IsolationWarning).toContain("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1");
+
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        providerInstances: {
+          agy: {
+            driver: "antigravity",
+            enabled: true,
+            environment: [{ name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", value: "1", sensitive: false }],
+          },
+        },
+      }),
+    );
+
+    await main(["doctor", "--json"]);
+    expect(isoCheck()).toMatchObject({
+      name: "t3-isolation",
+      ok: true,
+      detail: expect.stringContaining("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+    });
+
+    await main(["switch", "ana", "--json"]);
+    expect(JSON.parse(printed.at(-1)!).t3IsolationWarning).toBeUndefined();
   });
 
   test("switch without a T3 Code profile changes nothing and says how to make one", async () => {
@@ -412,6 +492,8 @@ describe("commands", () => {
     const saved = JSON.parse(readFileSync(join(home, ".agy-switch/accounts.json"), "utf8")).accounts[0];
     expect(saved.quota.models.map((b: { name: string }) => b.name)).toEqual(["3p-weekly", "3p-5h"]);
     expect(saved.quotaCheckedAt).toBeTruthy();
+    expect(saved.accessToken).toBe("at");
+    expect(saved.expiresAt).toBeGreaterThan(Date.now());
   });
 
   test("quota names each group's models and lists image generation, whose own limit Google doesn't report", async () => {
@@ -609,28 +691,36 @@ describe("commands", () => {
     writeKeychain(PLUGIN_KEYCHAIN_SERVICE, `${userScopeForId("expired-user")}/${figmaKey}`, stale);
     mkdirSync(antigravityConfigDir(), { recursive: true });
 
-    // Switch to ben (who has no token yet): receives ana's newest token, not dan's older or the expired one.
+    // Default T3-only switch to ben: carries over ana's newest plugin token to ben's scope,
+    // without touching the shared credential-user-scope file used by CLI/Antigravity apps.
+    writeFileSync(credentialUserScopePath(), scopeAna);
     await main(["switch", "ben", "--json"]);
-    expect(JSON.parse(printed[0])).toMatchObject({ switchedTo: "ben@example.com", carriedPlugins: ["figma"] });
+    expect(JSON.parse(printed[0])).toMatchObject({ switchedTo: "ben@example.com", target: "t3", carriedPlugins: ["figma"] });
     expect(readKeychain(PLUGIN_KEYCHAIN_SERVICE, `${scopeBen}/${figmaKey}`)).toBe(newest);
+    expect(readFileSync(credentialUserScopePath(), "utf8")).toBe(scopeAna);
+
+    // Switching with --cli updates the shared credential-user-scope file too.
+    await main(["switch", "ben", "--cli", "--json"]);
+    expect(JSON.parse(printed[1])).toMatchObject({ switchedTo: "ben@example.com", target: "agy" });
     expect(readFileSync(credentialUserScopePath(), "utf8")).toBe(scopeBen);
 
     // Switch back to ana when ana already has an equal token: no redundant carry-over.
     await main(["switch", "ana", "--target", "t3", "--json"]);
-    expect(JSON.parse(printed[1]).carriedPlugins).toBeUndefined();
+    expect(JSON.parse(printed[2]).carriedPlugins).toBeUndefined();
 
     // Simulate ben refreshing Figma to an even newer expiry; switching to ana now updates ana.
     const rotatedExpiry = new Date(Date.now() + 90 * 86_400_000).toISOString();
     const rotated = goKeyring({ token: { access_token: "at-rotated", refresh_token: "rt-rotated", expiry: rotatedExpiry } });
     writeKeychain(PLUGIN_KEYCHAIN_SERVICE, `${scopeBen}/${figmaKey}`, rotated);
 
-    await main(["switch", "ana", "--json"]);
-    expect(JSON.parse(printed[2])).toMatchObject({ switchedTo: "ana@example.com", carriedPlugins: ["figma"] });
+    await main(["switch", "ana", "--both", "--json"]);
+    expect(JSON.parse(printed[3])).toMatchObject({ switchedTo: "ana@example.com", target: "both", carriedPlugins: ["figma"] });
     expect(readKeychain(PLUGIN_KEYCHAIN_SERVICE, `${scopeAna}/${figmaKey}`)).toBe(rotated);
+    expect(readFileSync(credentialUserScopePath(), "utf8")).toBe(scopeAna);
 
     // Switching to ben now must NOT overwrite ben's newer token with dan's older token.
     await main(["switch", "ben", "--json"]);
-    expect(JSON.parse(printed[3]).carriedPlugins).toBeUndefined();
+    expect(JSON.parse(printed[4]).carriedPlugins).toBeUndefined();
     expect(readKeychain(PLUGIN_KEYCHAIN_SERVICE, `${scopeBen}/${figmaKey}`)).toBe(rotated);
   });
 

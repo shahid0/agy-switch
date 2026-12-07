@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { login } from "./login.ts";
-import { agyTokenPath, harnessBinary, storePath, t3AcpRoot, tildify } from "./paths.ts";
+import { agyTokenPath, harnessBinary, storePath, t3AcpRoot, t3SettingsPath, tildify } from "./paths.ts";
 import { carryPluginOAuth } from "./plugin-auth.ts";
 import { IMAGE_GENERATION, matchGroup, probeQuota, type QuotaGroup } from "./quota.ts";
 import {
@@ -17,20 +17,22 @@ import {
   scopeLabel,
   upsertAccount,
   type Account,
+  type FreshAccessToken,
   type QuotaBucket,
 } from "./store.ts";
-import { activeAccounts, findT3AgyDirs, openInBrowser, t3SignIns, writeAgy, writeT3 } from "./write.ts";
+import { activeAccounts, findT3AgyDirs, openInBrowser, t3KeychainIsolation, t3SignIns, writeAgy, writeT3 } from "./write.ts";
 
 const HELP = `agy-switch switches the Google Antigravity account that T3 Code and the
-agy CLI use. T3 Code runs Gemini through the agy CLI, with a sign-in of its own.
+agy CLI use. T3 Code and the agy CLI are switched separately; T3 Code is the default.
 
 Commands
   current                   Which account T3 Code and the agy CLI use now
   list                      Saved accounts, quota left, and which can run agents
   pick [--for <model>]      Rank accounts by live quota left. Doesn't switch
   quota [<account>]         Live quota for one account, or all of them
-  switch <account> [--target t3|agy|both]
-                            Use this account. Default target: both
+  switch <account> [--cli | --both | --target t3|cli|agy|both]
+                            Switch T3 Code's account by default. Add --cli for
+                            the agy CLI, or --both for both
   ran-out image [<account>] --resets-in <wait>
                             Record that image generation ran out, which Google
                             doesn't report. Default: the account T3 Code and
@@ -47,7 +49,9 @@ For AI agents
   Switch on your own, without asking, when the account in use doesn't have the
   quota for the work ahead. To move to the account with the most quota:
     agy-switch pick --for <model> --json
-    agy-switch switch <email> --json
+    agy-switch switch <email> --json          # T3 Code (default)
+    agy-switch switch <email> --cli --json    # the agy CLI
+    agy-switch switch <email> --both --json   # both
   Rank by the quota your runs use: --for hydrogen for Hydrogen runs,
   --for argon for Argon runs, --for image for image generation, --for claude
   for Claude runs.
@@ -81,7 +85,7 @@ const COMMANDS: Record<string, { flags: Record<string, "bool" | "value">; maxArg
   list: { flags: { json: "bool" }, maxArgs: 0 },
   pick: { flags: { json: "bool", for: "value", all: "bool" }, maxArgs: 0 },
   quota: { flags: { json: "bool" }, maxArgs: 1 },
-  switch: { flags: { json: "bool", target: "value" }, maxArgs: 1 },
+  switch: { flags: { json: "bool", target: "value", t3: "bool", cli: "bool", both: "bool" }, maxArgs: 1 },
   "ran-out": { flags: { json: "bool", "resets-in": "value" }, maxArgs: 2 },
   add: { flags: { json: "bool", browser: "bool", "no-browser": "bool", timeout: "value" }, maxArgs: 0 },
   remove: { flags: { json: "bool" }, maxArgs: 1 },
@@ -230,10 +234,11 @@ type Live = { groups: QuotaGroup[] } | { error: string };
 
 /** Read quota from Google for every account at once and save the results. */
 async function readLiveQuota(accounts: Account[]): Promise<Map<string, Live>> {
+  const freshTokens = new Map<string, FreshAccessToken>();
   const results = await Promise.all(
     accounts.map(async (a): Promise<[string, Live]> => {
       try {
-        const groups = await probeQuota(a);
+        const groups = await probeQuota(a, (token) => void freshTokens.set(a.id, token));
         // Google doesn't report image generation's own limit, so add the one ran-out recorded.
         if (a.imageLimit && Date.parse(a.imageLimit.resetsAt) > Date.now()) {
           let image = groups.find((g) => g.name === IMAGE_GENERATION);
@@ -248,7 +253,7 @@ async function readLiveQuota(accounts: Account[]): Promise<Map<string, Live>> {
   );
   const fresh = new Map<string, QuotaBucket[]>();
   for (const [id, r] of results) if ("groups" in r) fresh.set(id, limitsFor(r.groups));
-  if (fresh.size > 0) saveQuota(fresh, new Date().toISOString());
+  if (fresh.size > 0 || freshTokens.size > 0) saveQuota(fresh, new Date().toISOString(), freshTokens);
   return new Map(results);
 }
 
@@ -457,10 +462,30 @@ async function cmdQuota({ args, flags }: Parsed) {
   }
 }
 
+type SwitchTarget = "t3" | "agy" | "both";
+
+function resolveSwitchTarget(flags: Flags): SwitchTarget {
+  const chosen: SwitchTarget[] = [];
+  if (flags.t3) chosen.push("t3");
+  if (flags.cli) chosen.push("agy");
+  if (flags.both) chosen.push("both");
+  if (typeof flags.target === "string") {
+    const raw = flags.target.toLowerCase();
+    if (raw === "t3") chosen.push("t3");
+    else if (raw === "cli" || raw === "agy") chosen.push("agy");
+    else if (raw === "both") chosen.push("both");
+    else throw usage("--target must be t3, cli, agy or both.");
+  }
+  if (chosen.length > 1) throw usage("Use only one of --t3, --cli, --both or --target.");
+  return chosen[0] ?? "t3";
+}
+
+const T3_SHARED_KEYCHAIN_WARNING = () =>
+  `T3 Code shares the macOS keychain with the agy CLI. Set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 on Antigravity in ${tildify(t3SettingsPath())} so T3 Code uses its own sign-in file.`;
+
 function cmdSwitch({ args, flags }: Parsed) {
   if (!args[0]) throw usage("switch needs an account, such as: agy-switch switch you@example.com");
-  const target = flags.target ?? "both";
-  if (target !== "t3" && target !== "agy" && target !== "both") throw usage("--target must be t3, agy or both.");
+  const target = resolveSwitchTarget(flags);
 
   const accounts = readAccounts();
   const account = resolveAccount(args[0], accounts);
@@ -492,10 +517,12 @@ function cmdSwitch({ args, flags }: Parsed) {
   if (targets.includes("agy")) writeAgy(account, accounts);
   if (targets.includes("t3")) writeT3(account, t3Dirs);
   markUsed(account.id);
-  const pluginAuth = carryPluginOAuth(account);
+  const pluginAuth = carryPluginOAuth(account, { updateUserScope: targets.includes("agy") });
+  const t3IsolationWarning =
+    target === "t3" && t3KeychainIsolation() === "shared" ? T3_SHARED_KEYCHAIN_WARNING() : undefined;
 
   const previous = Object.fromEntries(targets.map((t) => [t, before[t as "t3" | "agy"]]));
-  // The agy CLI saves each refreshed sign-in over whatever the keychain holds, so a session that
+  // Running sessions save refreshed sign-ins back to their own token storage, so a session that
   // was running before the switch writes its account back. Tested 2026-11-20, with and without writer_id.
   const note =
     "Sessions already running keep the account they started with. When one refreshes its sign-in, within the hour, it writes that account back. " +
@@ -507,6 +534,7 @@ function cmdSwitch({ args, flags }: Parsed) {
       previous,
       ...(pluginAuth.carried.length > 0 ? { carriedPlugins: pluginAuth.carried } : {}),
       ...(pluginAuth.warning ? { pluginAuthWarning: pluginAuth.warning } : {}),
+      ...(t3IsolationWarning ? { t3IsolationWarning } : {}),
       note,
     });
   }
@@ -522,6 +550,7 @@ function cmdSwitch({ args, flags }: Parsed) {
     console.log(`Carried over plugin sign-in for ${pluginAuth.carried.join(", ")}.`);
   }
   if (pluginAuth.warning) console.log(pluginAuth.warning);
+  if (t3IsolationWarning) console.log(t3IsolationWarning);
   console.log(note);
 }
 
@@ -679,14 +708,31 @@ function cmdDoctor({ flags }: Parsed) {
       ok: true,
       detail: active.agy
         ? `Uses ${active.agy} (${process.platform === "darwin" ? "keychain, then " : ""}${tildify(agyTokenPath())})`
-        : "Not using a saved account. Switch it with: agy-switch switch <account>",
+        : "Not using a saved account. Switch it with: agy-switch switch <account> --cli",
     },
   ];
+  const isolation = t3KeychainIsolation();
+  if (isolation !== "not_applicable") {
+    checks.push({
+      name: "t3-isolation",
+      ok: isolation === "isolated",
+      detail:
+        isolation === "isolated"
+          ? "T3 Code keeps its sign-in out of the macOS keychain (AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set)"
+          : T3_SHARED_KEYCHAIN_WARNING(),
+    });
+  }
   const ok = checks.every((c) => c.ok);
   if (!ok) process.exitCode = 1;
   if (flags.json) return printJson({ ok, checks });
 
-  const labels: Record<string, string> = { accounts: "Accounts", "sign-in": "Sign-in", t3: "T3 Code", agy: "agy CLI" };
+  const labels: Record<string, string> = {
+    accounts: "Accounts",
+    "sign-in": "Sign-in",
+    t3: "T3 Code",
+    agy: "agy CLI",
+    "t3-isolation": "T3 isolation",
+  };
   table(checks.map((c) => [c.ok ? "ok" : "FAIL", labels[c.name], c.detail]));
 }
 
