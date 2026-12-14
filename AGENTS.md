@@ -6,11 +6,14 @@ default.
 It's there so you can keep working without the user, overnight too, when a run
 stops on a quota limit.
 
-agy-switch never reads quota from Google. Earlier versions read every account's
-quota from Google's internal Antigravity endpoints on each `pick`, all at once,
-and an account was banned on 2026-12-14, most likely for it. Don't read quota
-any other way either: no scripts against those endpoints, no loops that start
-agy runs only to see whether an account still works.
+agy-switch reads quota only the way T3 Code does: the official `agy usage`,
+for the one account an app uses now, at most every 5 minutes per account.
+Earlier versions read every account's quota from Google's internal Antigravity
+endpoints themselves, posing as the Antigravity app, on each `pick`, all at
+once, and an account was banned on 2026-12-14, most likely for it. Don't read
+quota any other way: no scripts against those endpoints, no switching through
+accounts to read each one, no loops that start agy runs only to see whether an
+account still works.
 
 ## When to switch
 
@@ -21,9 +24,10 @@ account they started with. When one refreshes its sign-in, within the hour, it
 writes that account back. Before each batch, check agy-switch current, and
 switch again if it changed back.
 
-1. Before a batch of runs, check which account is in use:
-   `agy-switch current --json`.
+1. Before a batch of runs, check which account is in use and what it has
+   left: `agy-switch usage --json` (`--cli` for agy CLI runs).
 2. If a run stops on a quota limit, don't start the next one. Run
+   `agy-switch usage --json` to record the limit it stopped on, then
    `agy-switch pick --json` (`--for image` when an image call failed), switch
    to the first candidate (see Switch), and run the stopped run again. When an
    image call fails on quota, record it with
@@ -41,13 +45,16 @@ terminal, the JSON comes on one line.
 | To | Run |
 | :-- | :-- |
 | See which account each app uses | `agy-switch current --json` |
+| See the quota of the account T3 Code uses | `agy-switch usage --json` |
+| See the quota of the account the agy CLI uses | `agy-switch usage --cli --json` |
 | Find the account to switch to | `agy-switch pick --json` |
+| Find the account to switch to for one kind of run | `agy-switch pick --for hydrogen --json` |
 | Find the account to switch to after an image call failed | `agy-switch pick --for image --json` |
 | Switch T3 Code (default) | `agy-switch switch <email> --json` |
 | Switch the agy CLI | `agy-switch switch <email> --cli --json` |
 | Switch both T3 Code and the agy CLI | `agy-switch switch <email> --both --json` |
 | Record that image generation ran out | `agy-switch ran-out image --resets-in <wait> --json` |
-| List saved accounts | `agy-switch list --json` |
+| List saved accounts with their last quota reading | `agy-switch list --json` |
 
 An account can also be given as the start of its email, its name, or its number
 in `list`. Prefer the full email: it can't match two accounts.
@@ -63,17 +70,48 @@ $ agy-switch current --json
 uses when you run it yourself, such as in a terminal. `null` means there's no
 sign-in, or one that isn't a saved account.
 
+## How much quota is left?
+
+```sh
+$ agy-switch usage --json
+{
+  "email": "dev@example.com",
+  "app": "t3",
+  "checkedAt": "2026-12-14T08:40:08.869Z",
+  "cached": false,
+  "groups": [
+    {
+      "name": "Gemini Models",
+      "models": ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"],
+      "left": 93,
+      "windows": [
+        {"window": "weekly", "left": 98, "resetsAt": "2026-12-20T23:34:14Z"},
+        {"window": "5h", "left": 93, "resetsAt": "2026-12-14T13:23:32Z"}
+      ]
+    }
+  ]
+}
+```
+
+- `usage` reads only the account T3 Code uses, or with `--cli` the account
+  the agy CLI uses. It runs the official `agy usage --json` as that account,
+  the way T3 Code reads its limits, and saves the reading.
+- It reads each account at most every 5 minutes. Within that, it returns the
+  saved reading with `cached: true`.
+- To read another account, it has to be in use. Don't switch only to read it.
+
 ## Which account to switch to?
 
 ```sh
 $ agy-switch pick --json
 {
-  "rankedBy": "not in use, then least recently used",
+  "rankedBy": "not in use, then quota left from saved readings, then least recently used",
   "candidates": [
     {
       "email": "ben@example.com",
       "name": "Ben",
       "active": {"t3": false, "agy": false},
+      "quota": {"left": 80, "limitedBy": "Gemini Models, 5h", "resetsAt": "2026-12-14T13:23:32Z", "checkedAt": "2026-12-14T06:10:00.000Z"},
       "imageLimitResetsAt": null,
       "lastUsedAt": "2026-11-07T09:00:00.000Z"
     }
@@ -82,16 +120,21 @@ $ agy-switch pick --json
 }
 ```
 
-- `pick` ranks from agy-switch's own records only, best first. It never
-  switches and never reads quota.
-- Accounts not in use come first, then the one switched to longest ago.
-  `lastUsedAt: null` means agy-switch never switched to it, and ranks first.
-- `--for image` also puts accounts whose image generation ran out last, until
-  `imageLimitResetsAt`. `--for` takes nothing else.
+- `pick` ranks from saved readings only, best first. It never switches and
+  never reads quota.
+- Accounts not in use come first. Then the most quota left, from each
+  account's last `usage` reading: a limit past its reset time counts as full,
+  and an account never read (`quota: null`) counts as full. Then the one
+  switched to longest ago.
+- `--for <model>` ranks by one model group, found by group name or by the
+  models `usage` listed in it: `--for hydrogen`, `--for neon`, `--for claude`.
+  `--for image` ranks by Gemini Models and puts accounts whose image
+  generation ran out last, until `imageLimitResetsAt`.
+- A reading is as old as `checkedAt`. Runs since then have used more.
 - It leaves out accounts that can't run agents. `--all` includes them.
 
-Choose by what the user said first, such as an account they named. Then the
-order `pick` gives.
+Choose by what the user said first, such as an account or a model they named.
+Then the order `pick` gives.
 
 ## When image generation runs out
 
@@ -168,9 +211,9 @@ stdout. Without it, the message goes to stderr.
 | Exit | `code` | What to do |
 | :-: | :-- | :-- |
 | 2 | `ambiguous` | `candidates` lists the matches. Ask the user which one they mean |
-| 2 | `not_found` | Run `list` and check the account |
+| 2 | `not_found` | Run `list` and check the account. From `usage`: the app doesn't use a saved account |
 | 2 | `cannot_run_agents` | Tell the user the account needs `agy-switch add`. Don't quietly pick another one |
-| 2 | `no_match` | `pick --for` takes only `image`. Leave `--for` out otherwise |
+| 2 | `no_match` | `--for` matched no model group in the saved readings. `groups` lists them |
 | 2 | `usage`, `no_accounts`, `none_can_run_agents` | Fix the command, or tell the user to add an account |
 | 1 | `failed`, `no_t3_signin`, `missing_permission` | Report the message. Don't retry blindly |
 
@@ -190,8 +233,9 @@ different account without saying so.
   `agy-switch current` and switch with `agy-switch switch <email>`. For
   terminal `agy` CLI runs, check `agy` and switch with `--cli`.
 - **That every account can run agents.** Check `canRunAgents`.
-- **That agy-switch knows quota.** It never reads it. A run that stops on a
-  quota limit is the only signal. Don't add a check of your own.
+- **That a reading is current.** `pick` and `list` show each account's last
+  `usage` reading, taken while it was in use. A run that stops on a quota
+  limit is the surest signal. Don't add a check of your own.
 - **That editing the files works the same.** Use the commands. The account file
   is written atomically, and a hand edit skips every check. On macOS the agy CLI
   reads its keychain item before its file, so editing the file alone changes

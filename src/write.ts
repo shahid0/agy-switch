@@ -81,7 +81,7 @@ export function activeAccounts(accounts: Account[]): { t3: string | null; agy: s
 }
 
 /** The account's sign-in in the agy CLI's own format. agy renews the access token when it has expired. */
-function agySignIn(account: Account): string {
+export function agySignIn(account: Account): string {
   return JSON.stringify({
     token: {
       access_token: account.accessToken ?? "",

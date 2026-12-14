@@ -12,10 +12,12 @@ import {
   readAccounts,
   recordImageLimit,
   removeAccount,
+  saveUsage,
   scopeLabel,
   upsertAccount,
   type Account,
 } from "./store.ts";
+import { matchGroups, readUsage, tightest, USAGE_FLOOR_MS, windowsAt } from "./usage.ts";
 import { activeAccounts, findT3AgyDirs, openInBrowser, t3KeychainIsolation, t3SignIns, writeAgy, writeT3 } from "./write.ts";
 
 const HELP = `agy-switch switches the Google Antigravity account that T3 Code and the
@@ -23,10 +25,12 @@ agy CLI use. T3 Code and the agy CLI are switched separately; T3 Code is the def
 
 Commands
   current                   Which account T3 Code and the agy CLI use now
-  list                      Saved accounts, when each was last used, and which
+  list                      Saved accounts, their last quota reading, and which
                             can run agents
-  pick [--for image]        Rank accounts from what agy-switch has recorded:
-                            least recently used first. Doesn't switch
+  usage [--cli]             Quota of the account T3 Code uses (--cli: the agy
+                            CLI's), read with agy usage, at most every 5 minutes
+  pick [--for <model>]      Rank accounts from saved quota readings. Doesn't
+                            switch or read quota
   switch <account> [--cli | --both | --target t3|cli|agy|both]
                             Switch T3 Code's account by default. Add --cli for
                             the agy CLI, or --both for both
@@ -43,7 +47,7 @@ Add --json for JSON output. It works with every command except help and agent.
 
 For AI agents
   Switch only when a run stops on a quota limit, then run it again.
-  agy-switch never reads quota from Google.
+    agy-switch usage --json                   # records the limit it stopped on
     agy-switch pick --json                    # --for image after an image call
     agy-switch switch <email> --json          # T3 Code (default)
     agy-switch switch <email> --cli --json    # the agy CLI
@@ -77,6 +81,7 @@ const COMMANDS: Record<string, { flags: Record<string, "bool" | "value">; maxArg
   current: { flags: { json: "bool" }, maxArgs: 0 },
   list: { flags: { json: "bool" }, maxArgs: 0 },
   pick: { flags: { json: "bool", for: "value", all: "bool" }, maxArgs: 0 },
+  usage: { flags: { json: "bool", cli: "bool" }, maxArgs: 0 },
   switch: { flags: { json: "bool", target: "value", t3: "bool", cli: "bool", both: "bool" }, maxArgs: 1 },
   "ran-out": { flags: { json: "bool", "resets-in": "value" }, maxArgs: 2 },
   add: { flags: { json: "bool", browser: "bool", "no-browser": "bool", timeout: "value" }, maxArgs: 0 },
@@ -199,7 +204,10 @@ const IMAGE_GENERATION = "Image generation";
 const imageLimitResetsAt = (a: Account) =>
   a.imageLimit && Date.parse(a.imageLimit.resetsAt) > Date.now() ? a.imageLimit.resetsAt : null;
 
-const lastUsedText = (iso: string | null) => (iso ? `${span(iso)} ago` : "never");
+/** "12m ago", or "just now" within a minute. */
+const ago = (iso: string) => (Date.now() - Date.parse(iso) < 60_000 ? "just now" : `${span(iso)} ago`);
+
+const lastUsedText = (iso: string | null) => (iso ? ago(iso) : "never");
 
 function cmdCurrent({ flags }: Parsed) {
   const active = activeAccounts(readAccounts());
@@ -209,6 +217,18 @@ function cmdCurrent({ flags }: Parsed) {
     ["agy CLI", active.agy ?? "none of your saved accounts"],
   ]);
 }
+
+/** The account's last reading as it stands now, with how old it is, or null when there's none. */
+function quotaNow(a: Account, groups?: string[]) {
+  if (!a.usage) return null;
+  const now = Date.now();
+  const pool = groups ? a.usage.groups.filter((g) => groups.includes(g.name)) : a.usage.groups;
+  const low = tightest(pool, now);
+  return low ? { ...low, checkedAt: a.usage.checkedAt } : null;
+}
+
+const quotaText = (q: ReturnType<typeof quotaNow>) =>
+  q ? `${q.left}%, read ${ago(q.checkedAt)}` : "not read yet";
 
 function cmdList({ flags }: Parsed) {
   const accounts = readAccounts();
@@ -224,29 +244,33 @@ function cmdList({ flags }: Parsed) {
     canRunAgents: canRunAgents(a),
     missingScopes: missingScopes(a).map(scopeLabel),
     active: { t3: active.t3 === a.email, agy: active.agy === a.email },
+    quota: quotaNow(a),
     imageLimitResetsAt: imageLimitResetsAt(a),
     lastUsedAt: a.lastUsedAt,
   }));
   if (flags.json) return printJson(rows);
 
   table([
-    ["#", "EMAIL", "NAME", "LAST USED", "CAN RUN AGENTS", "IN USE BY", "IMAGES"],
+    ["#", "EMAIL", "NAME", "QUOTA LEFT", "LAST USED", "CAN RUN AGENTS", "IN USE BY", "IMAGES"],
     ...rows.map((r) => [
       String(r.index),
       r.email,
       r.name,
+      quotaText(r.quota),
       lastUsedText(r.lastUsedAt),
       r.canRunAgents ? "yes" : `no, missing ${r.missingScopes.join(", ")}`,
       [r.active.t3 && "T3 Code", r.active.agy && "agy CLI"].filter(Boolean).join(", "),
       r.imageLimitResetsAt ? `ran out, resets in ${span(r.imageLimitResetsAt)}` : "",
     ]),
   ]);
+  console.log("\nQuota left is each account's last agy usage reading, with limits past their reset time counted as full.");
 }
 
 /**
- * Ranks accounts from what agy-switch has recorded, never from Google: with
- * --for image, accounts whose image generation ran out go last; then accounts
- * in use go after the rest; then the least recently used comes first.
+ * Ranks accounts from saved readings, never by reading quota: with --for
+ * image, accounts whose image generation ran out go last; accounts in use go
+ * after the rest; then the most quota left, an account never read counting as
+ * full; then the least recently used.
  */
 function cmdPick({ flags }: Parsed) {
   const accounts = readAccounts();
@@ -259,45 +283,52 @@ function cmdPick({ flags }: Parsed) {
       "none_can_run_agents",
     );
   }
-  const forImage = typeof flags.for === "string";
-  if (forImage && !/^images?$/i.test(flags.for as string)) {
-    throw new CliError(
-      `pick doesn't read quota, so it ranks only for image generation, from ran-out records. Use --for image, or leave --for out.`,
-      2,
-      "no_match",
-      { groups: [IMAGE_GENERATION] },
-    );
+
+  const query = typeof flags.for === "string" ? flags.for : undefined;
+  const forImage = query !== undefined && /^images?$/i.test(query);
+  const known = new Map<string, { name: string; models: string[] }>();
+  for (const a of accounts) for (const g of a.usage?.groups ?? []) known.set(g.name, g);
+  let groups: string[] | undefined;
+  if (query !== undefined && known.size > 0) {
+    // Image generation uses the Gemini Models limits, plus one of its own that ran-out records.
+    groups = matchGroups([...known.values()], forImage ? "gemini" : query);
+    if (groups.length === 0 && !forImage) {
+      const names = [...known.keys()];
+      throw new CliError(`No model group matches "${query}". Groups: ${names.join(", ")}.`, 2, "no_match", { groups: names });
+    }
   }
 
   const active = activeAccounts(accounts);
   const usedAt = (iso: string | null) => (iso ? Date.parse(iso) : 0);
   const candidates = pool
-    .map((a) => {
-      const inUse = { t3: active.t3 === a.email, agy: active.agy === a.email };
-      return {
-        email: a.email,
-        name: a.name,
-        active: inUse,
-        imageLimitResetsAt: imageLimitResetsAt(a),
-        lastUsedAt: a.lastUsedAt,
-        ...(flags.all ? { canRunAgents: canRunAgents(a), missingScopes: missingScopes(a).map(scopeLabel) } : {}),
-      };
-    })
+    .map((a) => ({
+      email: a.email,
+      name: a.name,
+      active: { t3: active.t3 === a.email, agy: active.agy === a.email },
+      quota: quotaNow(a, groups),
+      imageLimitResetsAt: imageLimitResetsAt(a),
+      lastUsedAt: a.lastUsedAt,
+      ...(flags.all ? { canRunAgents: canRunAgents(a), missingScopes: missingScopes(a).map(scopeLabel) } : {}),
+    }))
     .sort(
       (x, y) =>
         (forImage ? Number(Boolean(x.imageLimitResetsAt)) - Number(Boolean(y.imageLimitResetsAt)) : 0) ||
         Number(x.active.t3 || x.active.agy) - Number(y.active.t3 || y.active.agy) ||
+        (y.quota?.left ?? 100) - (x.quota?.left ?? 100) ||
         usedAt(x.lastUsedAt) - usedAt(y.lastUsedAt),
     );
 
-  const rankedBy = `${forImage ? "image generation not run out, then " : ""}not in use, then least recently used`;
+  const rankedBy =
+    `${forImage ? "image generation not run out, then " : ""}not in use, ` +
+    `then quota left${groups?.length ? ` on ${groups.join(" and ")}` : ""} from saved readings, then least recently used`;
   if (flags.json) return printJson({ rankedBy, candidates, next: "agy-switch switch <email> --json" });
 
-  console.log(`Ranked by ${rankedBy}, from agy-switch's own records. agy-switch doesn't read quota.\n`);
+  console.log(`Ranked by ${rankedBy}. An account never read counts as full.\n`);
   table(
     candidates.map((c, i) => [
       `${i + 1}`,
       c.email,
+      quotaText(c.quota),
       `last used ${lastUsedText(c.lastUsedAt)}`,
       [
         inUseBy(c.active),
@@ -309,6 +340,51 @@ function cmdPick({ flags }: Parsed) {
     ]),
   );
   console.log("\nSwitch with: agy-switch switch <email>");
+}
+
+/**
+ * The quota of the account an app uses now, read the way T3 Code reads it:
+ * `agy usage --json`, one account, no more than once every 5 minutes.
+ */
+async function cmdUsage({ flags }: Parsed) {
+  const accounts = readAccounts();
+  if (accounts.length === 0) throw noAccounts();
+  const app = flags.cli ? "agy" : "t3";
+  const email = activeAccounts(accounts)[app];
+  if (!email) {
+    throw new CliError(
+      `${appNames([app])} doesn't use a saved account, so there's no quota to read. Switch it with: agy-switch switch <account>${app === "agy" ? " --cli" : ""}`,
+      2,
+      "not_found",
+    );
+  }
+  let account = accounts.find((a) => a.email === email)!;
+  const age = account.usage ? Date.now() - Date.parse(account.usage.checkedAt) : Infinity;
+  const cached = age < USAGE_FLOOR_MS;
+  if (!cached) {
+    saveUsage(account.id, await readUsage(account));
+    account = readAccounts().find((a) => a.id === account.id)!;
+  }
+  const usage = account.usage!;
+  const now = Date.now();
+  const groups = usage.groups.map((g) => {
+    const windows = windowsAt(g, now);
+    return { name: g.name, models: g.models, left: Math.min(...windows.map((w) => w.left)), windows };
+  });
+  if (flags.json) return printJson({ email, app, checkedAt: usage.checkedAt, cached, groups });
+
+  console.log(`${email}, in use by ${appNames([app])}. ${cached ? `Read ${ago(usage.checkedAt)}; agy-switch reads each account at most every 5 minutes.` : "Read just now with agy usage."}\n`);
+  table(
+    groups.map((g) => [
+      `  ${g.name}`,
+      g.windows.map((w) => `${w.window} ${w.left}%${w.left < 100 && w.resetsAt ? ` (resets in ${span(w.resetsAt)})` : ""}`).join("   "),
+    ]),
+  );
+  const listed = groups.filter((g) => g.models.length > 0);
+  if (listed.length > 0) {
+    console.log("\nModels in each group:");
+    table(listed.map((g) => [`  ${g.name}`, g.models.join(", ")]));
+  }
 }
 
 type SwitchTarget = "t3" | "agy" | "both";
@@ -587,6 +663,7 @@ const RUN: Record<string, (p: Parsed) => void | Promise<void>> = {
   current: cmdCurrent,
   list: cmdList,
   pick: cmdPick,
+  usage: cmdUsage,
   switch: cmdSwitch,
   "ran-out": cmdRanOut,
   add: cmdAdd,

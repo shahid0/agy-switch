@@ -110,6 +110,7 @@ describe("resolveAccount", () => {
 });
 
 describe("commands", () => {
+  const originalPath = process.env.PATH;
   let home: string;
   let printed: string[];
   /** Fails any network call: only add reaches Google, to sign in. */
@@ -157,6 +158,7 @@ describe("commands", () => {
   afterEach(() => {
     mock.restore();
     process.exitCode = 0;
+    process.env.PATH = originalPath;
   });
 
   test("refuses an account that can't run agents, with exit code 2, and writes nothing", async () => {
@@ -436,25 +438,163 @@ describe("commands", () => {
     expect(JSON.parse(printed[0]).error.code).toBe("usage");
   });
 
-  test("pick ranks accounts not in use first, least recently used first, never used before any", async () => {
+  /** An agy usage reading: Gemini Models at `gemini`% on its 5h window, Claude and GPT models full. */
+  const reading = (gemini: number, over: { checkedAt?: string; resetsAt?: string } = {}) => ({
+    checkedAt: over.checkedAt ?? new Date().toISOString(),
+    groups: [
+      {
+        name: "Gemini Models",
+        models: ["Gemini 4 Neon", "Gemini 4 Hydrogen"],
+        windows: [{ window: "5h", left: gemini, resetsAt: over.resetsAt ?? new Date(Date.now() + 3_600_000).toISOString() }],
+      },
+      { name: "Claude and GPT models", models: ["Claude Opus 5.5"], windows: [{ window: "5h", left: 100, resetsAt: null }] },
+    ],
+  });
+
+  /**
+   * A stand-in agy on PATH: `agy usage --json` logs what it ran with and prints
+   * the given output, or fails with `stderr`.
+   */
+  const fakeAgy = (output: unknown, stderr?: string) => {
+    const bin = join(home, "bin");
+    mkdirSync(bin, { recursive: true });
+    const log = join(home, "agy-calls.log");
+    writeFileSync(join(home, "agy-out.json"), JSON.stringify(output));
+    writeFileSync(
+      join(bin, "agy"),
+      [
+        "#!/bin/sh",
+        `printf '%s|%s|%s|%s\\n' "$*" "$HOME" "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" >> "${log}"`,
+        stderr ? `echo '${stderr}' >&2; exit 1` : `cat "${join(home, "agy-out.json")}"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${bin}:${originalPath}`;
+    return () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+  };
+  const usageOutput = {
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen",
+            buckets: [
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.985, reset_time: "2099-12-20T23:34:14Z" },
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.4, reset_time: "2099-12-14T13:23:32Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [{ id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 }],
+          },
+        ],
+      },
+    },
+  };
+
+  test("usage reads the account T3 Code uses with agy usage, from a home of its own, and saves the reading", async () => {
+    const calls = fakeAgy(usageOutput);
+    await main(["usage", "--json"]);
+    const out = JSON.parse(printed[0]);
+    expect(out).toMatchObject({ email: "ana@example.com", app: "t3", cached: false });
+    expect(out.groups.map((g: { name: string; left: number; models: string[] }) => [g.name, g.left, g.models])).toEqual([
+      ["Gemini Models", 40, ["Gemini 4 Neon", "Gemini 4 Hydrogen"]],
+      ["Claude and GPT models", 100, ["Claude Opus 5.5", "Claude Sonnet 5.5"]],
+    ]);
+    const [call] = calls();
+    const [args, usageHome, forceFile, signIn] = call.split("|");
+    expect(args).toBe("usage --json");
+    expect(usageHome.startsWith(join(home, ".agy-switch", "usage-"))).toBe(true);
+    expect(forceFile).toBe("1");
+    expect(JSON.parse(call.slice(call.indexOf("{"))).token.refresh_token).toBe("rt-ana");
+    expect(signIn).toBeTruthy();
+    // The sign-in it ran with is gone afterwards.
+    expect(existsSync(usageHome)).toBe(false);
+    const saved = JSON.parse(readFileSync(join(home, ".agy-switch/accounts.json"), "utf8")).accounts[0];
+    expect(saved.usage.groups[0].windows).toEqual([
+      { window: "weekly", left: 99, resetsAt: "2099-12-20T23:34:14Z" },
+      { window: "5h", left: 40, resetsAt: "2099-12-14T13:23:32Z" },
+    ]);
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  test("usage reads each account no more than once every 5 minutes", async () => {
+    const calls = fakeAgy(usageOutput);
+    await main(["usage", "--json"]);
+    await main(["usage", "--json"]);
+    expect(calls()).toHaveLength(1);
+    expect(JSON.parse(printed[1]).cached).toBe(true);
+
+    saveAccounts([account("ana", { usage: reading(10, { checkedAt: new Date(Date.now() - 6 * 60_000).toISOString() }) })]);
+    await main(["usage", "--json"]);
+    expect(calls()).toHaveLength(2);
+    expect(JSON.parse(printed[2])).toMatchObject({ cached: false, groups: [{ name: "Gemini Models", left: 40 }, {}] });
+  });
+
+  test("usage --cli reads the agy CLI's account, and refuses an app on an account that isn't saved", async () => {
+    const calls = fakeAgy(usageOutput);
+    agyUses("ben");
+    await main(["usage", "--cli", "--json"]);
+    expect(JSON.parse(printed[0])).toMatchObject({ email: "ben@example.com", app: "agy" });
+    expect(calls()[0]).toContain('"refresh_token":"rt-ben"');
+
+    agyUses("unsaved");
+    await main(["usage", "--cli", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[1]).error).toMatchObject({ code: "not_found" });
+    expect(calls()).toHaveLength(1);
+  });
+
+  test("usage passes on what agy says when it can't read quota, and saves nothing", async () => {
+    fakeAgy(null, "Please sign in to continue");
+    await main(["usage", "--json"]);
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(printed[0]).error.message).toBe("Google no longer accepts this account's sign-in. Sign in again with: agy-switch add");
+    expect(JSON.parse(readFileSync(join(home, ".agy-switch/accounts.json"), "utf8")).accounts[0].usage).toBeUndefined();
+  });
+
+  test("pick ranks accounts not in use first, then by saved quota, an account never read counting as full, then least recently used", async () => {
     saveAccounts([
       account("ana", { lastUsedAt: "2026-12-01T00:00:00.000Z" }),
-      account("ben", { lastUsedAt: "2026-12-10T00:00:00.000Z" }),
-      account("dan", { lastUsedAt: "2026-12-05T00:00:00.000Z" }),
-      account("eve"),
+      account("ben", { lastUsedAt: "2026-12-10T00:00:00.000Z", usage: reading(30) }),
+      account("dan", { lastUsedAt: "2026-12-05T00:00:00.000Z", usage: reading(80) }),
+      account("eve", { lastUsedAt: "2026-12-11T00:00:00.000Z" }),
+      account("fay", { lastUsedAt: "2026-12-12T00:00:00.000Z", usage: reading(0, { resetsAt: "2026-01-01T00:00:00.000Z" }) }),
       account("cleo", { grantedScopes: SCOPES.slice(0, 2) }),
     ]);
     await main(["pick", "--json"]);
     const out = JSON.parse(printed[0]);
-    expect(out.rankedBy).toBe("not in use, then least recently used");
-    // ana is in use by T3 Code, so it goes last though it was used longest ago; cleo can't run agents.
-    expect(out.candidates.map((c: { email: string }) => c.email)).toEqual([
-      "eve@example.com",
-      "dan@example.com",
-      "ben@example.com",
-      "ana@example.com",
+    expect(out.rankedBy).toBe("not in use, then quota left from saved readings, then least recently used");
+    // ana is in use by T3 Code, so it goes last; fay's empty window has reset, so it counts as full; cleo can't run agents.
+    expect(out.candidates.map((c: { email: string; quota: { left: number } | null }) => [c.email, c.quota?.left ?? null])).toEqual([
+      ["eve@example.com", null],
+      ["fay@example.com", 100],
+      ["dan@example.com", 80],
+      ["ben@example.com", 30],
+      ["ana@example.com", null],
     ]);
-    expect(out.candidates[3].active).toEqual({ t3: true, agy: false });
+  });
+
+  test("pick --for ranks by the model group a model is in, and fails on a name no reading has", async () => {
+    const claudeLow = reading(90);
+    claudeLow.groups[1].windows[0].left = 5;
+    saveAccounts([account("ana"), account("ben", { usage: claudeLow }), account("dan", { usage: reading(50) })]);
+    await main(["pick", "--for", "hydrogen", "--json"]);
+    let out = JSON.parse(printed[0]);
+    expect(out.rankedBy).toContain("quota left on Gemini Models");
+    expect(out.candidates.map((c: { email: string }) => c.email)).toEqual(["ben@example.com", "dan@example.com", "ana@example.com"]);
+
+    await main(["pick", "--for", "claude", "--json"]);
+    out = JSON.parse(printed[1]);
+    expect(out.candidates.map((c: { email: string }) => c.email)).toEqual(["dan@example.com", "ben@example.com", "ana@example.com"]);
+
+    await main(["pick", "--for", "llama", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[2]).error).toMatchObject({ code: "no_match", groups: ["Gemini Models", "Claude and GPT models"] });
   });
 
   test("ran-out image records the limit for the account in use, and pick --for image ranks it last", async () => {
@@ -470,7 +610,7 @@ describe("commands", () => {
     printed = [];
     await main(["pick", "--for", "image", "--json"]);
     const out = JSON.parse(printed[0]);
-    expect(out.rankedBy).toBe("image generation not run out, then not in use, then least recently used");
+    expect(out.rankedBy).toBe("image generation not run out, then not in use, then quota left from saved readings, then least recently used");
     // ana is in use, but its image generation hasn't run out; ben's has.
     expect(out.candidates.map((c: { email: string; imageLimitResetsAt: string | null }) => [c.email, c.imageLimitResetsAt])).toEqual([
       ["ana@example.com", null],
@@ -492,20 +632,14 @@ describe("commands", () => {
     ]);
   });
 
-  test("pick --for anything but image fails: there's no quota to rank by", async () => {
-    await main(["pick", "--for", "hydrogen", "--json"]);
-    expect(process.exitCode).toBe(2);
-    expect(JSON.parse(printed[0]).error).toMatchObject({ code: "no_match", groups: ["Image generation"] });
-  });
-
-  test("list shows when each account was last used and a recorded image limit, and no quota", async () => {
-    saveAccounts([account("ana", { lastUsedAt: "2026-12-01T00:00:00.000Z", imageLimit: soon() }), account("ben")]);
+  test("list shows each account's last reading, when it was last used and a recorded image limit, and reads nothing", async () => {
+    saveAccounts([account("ana", { lastUsedAt: "2026-12-01T00:00:00.000Z", imageLimit: soon(), usage: reading(40) }), account("ben")]);
     await main(["list", "--json"]);
     const [ana, ben] = JSON.parse(printed[0]);
     expect(ana).toMatchObject({ email: "ana@example.com", lastUsedAt: "2026-12-01T00:00:00.000Z", active: { t3: true, agy: false } });
     expect(ana.imageLimitResetsAt).toBeTruthy();
-    expect(ana).not.toHaveProperty("quota");
-    expect(ben).toMatchObject({ lastUsedAt: null, imageLimitResetsAt: null });
+    expect(ana.quota).toMatchObject({ left: 40, limitedBy: "Gemini Models, 5h" });
+    expect(ben).toMatchObject({ quota: null, lastUsedAt: null, imageLimitResetsAt: null });
   });
 
   test("ran-out records the account it's given, and asks for one when T3 Code and the agy CLI use different accounts", async () => {

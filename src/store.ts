@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { storeDir, storePath } from "./paths.ts";
+import type { Usage } from "./usage.ts";
 
 /** Scopes an Antigravity agent needs. `aicode` is the entitlement; without it
  *  the ACP harness refuses the credential with `invalid_scope`. */
@@ -30,6 +31,8 @@ export type Account = {
   expiresAt?: number;
   /** Scopes Google actually granted. Authoritative; the token file's list is not. */
   grantedScopes: string[];
+  /** The account's last `agy usage` reading, taken while it was in use. */
+  usage?: Usage | null;
   /** When image generation ran out, from `ran-out`: Google doesn't report it. */
   imageLimit?: { resetsAt: string; recordedAt: string } | null;
   addedAt: string;
@@ -101,6 +104,14 @@ export function markUsed(id: string): void {
   const account = store.accounts.find((a) => a.id === id);
   if (!account) return;
   account.lastUsedAt = new Date().toISOString();
+  writeStore(store);
+}
+
+export function saveUsage(id: string, usage: Usage): void {
+  const store = readStore();
+  const account = store.accounts.find((a) => a.id === id);
+  if (!account) return;
+  account.usage = usage;
   writeStore(store);
 }
 

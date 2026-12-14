@@ -9,7 +9,7 @@ default. You can run it yourself or let an AI agent drive it.
 Switching by hand means signing in again in a browser and copying token files
 between folders. agy-switch keeps your accounts and switches with one command,
 so an agent can keep working, overnight too, when a run stops on a quota limit.
-It never reads quota from Google: see [Why there's no quota check](#why-theres-no-quota-check).
+It reads quota only the way T3 Code does: see [How quota is read](#how-quota-is-read).
 
 agy-switch isn't affiliated with Google or T3 Code.
 
@@ -29,8 +29,9 @@ agy-switch doctor
 
 ```sh
 agy-switch add                              # sign in with Google and save the account
-agy-switch list                             # saved accounts and when each was last used
-agy-switch pick                             # rank accounts, least recently used first
+agy-switch usage                            # quota of the account T3 Code uses
+agy-switch list                             # saved accounts and their last quota reading
+agy-switch pick                             # rank accounts from saved readings
 agy-switch switch ben@example.com           # switch T3 Code (default)
 agy-switch switch ben@example.com --cli     # switch the agy CLI
 agy-switch switch ben@example.com --both    # switch both
@@ -41,8 +42,9 @@ agy-switch switch ben@example.com --both    # switch both
 | Command | What it does |
 | :-- | :-- |
 | `current` | Shows which account T3 Code and the agy CLI use now |
-| `list` | Lists saved accounts, when each was last used, and which can run agents |
-| `pick [--for image] [--all]` | Ranks accounts from agy-switch's own records: not in use first, then least recently used. Doesn't switch |
+| `list` | Lists saved accounts, their last quota reading, when each was last used, and which can run agents |
+| `usage [--cli]` | Reads the quota of the account T3 Code uses (`--cli`: the agy CLI's) with `agy usage`, at most every 5 minutes |
+| `pick [--for <model>] [--all]` | Ranks accounts from saved readings: not in use first, then quota left, then least recently used. Doesn't switch or read quota |
 | `switch <account> [--cli \| --both \| --target t3\|cli\|agy\|both]` | Switches T3 Code by default. Add `--cli` for the agy CLI, or `--both` for both |
 | `ran-out image [<account>] --resets-in <wait>` | Records that image generation ran out. Default: the account T3 Code and the agy CLI use |
 | `add [--browser] [--timeout <seconds>]` | Signs in with Google and saves the account |
@@ -61,8 +63,9 @@ what each error code means, and what to tell the user. The short version:
 switch only when a run stops on a quota limit, then run it again.
 
 ```sh
-agy-switch pick --json                  # not in use first, then least recently used
-agy-switch switch <email> --json        # move to it
+agy-switch usage --json                 # record the limit the run stopped on
+agy-switch pick --json                  # rank the others from saved readings
+agy-switch switch <email> --json        # move to the first
 ```
 
 When an image call fails on quota, record it with
@@ -70,16 +73,20 @@ When an image call fails on quota, record it with
 in the error, such as 4h57m19s. Until it resets, `pick --for image` ranks that
 account last.
 
-## Why there's no quota check
+## How quota is read
 
-Earlier versions read every saved account's quota live from Google's internal
-Antigravity endpoints on each `pick`, `list` and `quota`, all at once, from one
-IP, posing as the Antigravity app. Only the Antigravity app is meant to call
-those endpoints. An account was banned on 2026-12-14, most likely for this. So
-agy-switch no longer calls them, and `quota` is gone. `pick` ranks only from
-what agy-switch records itself: which account is in use, when each was last
-switched to, and image limits recorded with `ran-out`. Check quota in the
-Antigravity app.
+The way T3 Code reads its Antigravity limits. `usage` runs the official
+`agy usage --json` as the account an app uses now, from a home folder of its
+own that holds only that account's sign-in, read from a file rather than the
+keychain, and deleted afterwards. It reads each account at most every 5
+minutes, and saves the reading. `list` and `pick` show those saved readings and
+never read quota themselves; a limit past its reset time counts as full.
+
+Earlier versions called Google's internal Antigravity quota endpoints
+themselves, posing as the Antigravity app, for every saved account at once on
+each `pick`, `list` and `quota`. An account was banned on 2026-12-14, most
+likely for that. agy-switch no longer calls those endpoints, and it never reads
+an account that isn't in use.
 
 ## Signing in
 
@@ -121,8 +128,8 @@ printf 'add-generic-password -U -s gemini -a antigravity -w %s\n' "$(cat ~/.agy-
 Like the agy CLI, agy-switch sends the sign-in to `security` on stdin, so it never
 shows in the process list.
 
-agy-switch connects to the network only in `add`, to sign in and learn which
-Google account signed in. `switch` copies the saved sign-in and never refreshes
+agy-switch connects to the network itself only in `add`, to sign in and learn
+which Google account signed in. `usage` leaves the network to the agy CLI. `switch` copies the saved sign-in and never refreshes
 it: the agy CLI renews an expired access token itself, on its own schedule.
 
 ## Exit codes

@@ -31,7 +31,10 @@ Plain, exact, calm. Never cute, never alarmed, never salesy.
 | the agy CLI | surface | The `agy` command you run yourself, such as in a terminal. Its target name is `agy` |
 | profile | instance, GEMINI_HOME | The folder T3 Code keeps for its Antigravity provider, under ~/.t3/userdata/providers/antigravity |
 | keychain | keyring | The macOS keychain, where the agy CLI keeps its sign-in. Developer docs may name the item: `gemini`/`antigravity` |
-| quota limit | bucket | A limit Google puts on runs. agy-switch never reads one; a run that stops on one says so |
+| quota limit | bucket | A limit Google puts on a model group, over 5 hours or a week |
+| quota left | score, headroom | Percent left on a limit |
+| reading | snapshot, probe | What one `usage` run saw for an account. JSON: `usage`, `checkedAt` |
+| model group | bucket | Models that share limits, named by Google, such as Claude and GPT models |
 | image generation | images quota, image bucket | Making images, such as with generate_image. Its limit is recorded with ran-out |
 | last used | | When agy-switch last switched an app to the account. JSON: `lastUsedAt` |
 | sign in, sign-in | log in, authenticate, authorise | Approving an account in the browser |
@@ -45,7 +48,8 @@ Plain, exact, calm. Never cute, never alarmed, never salesy.
 | switch | Make an app use an account | activate, use (an alias only) |
 | add | Sign in and save an account | login |
 | remove | Delete a saved account | delete, rm (an alias only) |
-| pick | Rank accounts from agy-switch's own records. Never switches or reads quota | choose, best (an alias only) |
+| pick | Rank accounts from saved readings. Never switches or reads quota | choose, best (an alias only) |
+| usage | Read the quota of the account an app uses, with agy usage | probe, check |
 | ran out | Record that image generation ran out on an account. Command: ran-out | exhausted, mark |
 
 ## Never name
@@ -61,7 +65,7 @@ Plain, exact, calm. Never cute, never alarmed, never salesy.
 | When to switch | Switch only when a run stops on a quota limit, then run it again. |
 | Running sessions | Sessions already running keep the account they started with. When one refreshes its sign-in, within the hour, it writes that account back. |
 | After a switch | Before each batch, check agy-switch current, and switch again if it changed back. |
-| No quota check | agy-switch never reads quota from Google. |
+| Reading quota | agy-switch reads quota only with agy usage, for the account an app uses now, at most every 5 minutes. |
 | After an image call fails on quota | When an image call fails on quota, record it with agy-switch ran-out image --resets-in <wait>, then switch. |
 | Fixing an account | Run agy-switch add and approve every permission. |
 | Exit codes | 0 done, 1 something failed, 2 the command needs fixing. |
