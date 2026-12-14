@@ -9,17 +9,6 @@ export const REQUIRED_SCOPES = [
   "https://www.googleapis.com/auth/aicode",
 ] as const;
 
-/** One quota limit, e.g. the 5-hour window on Claude and GPT models. */
-export type QuotaBucket = {
-  name: string;
-  percentage: number;
-  reset_time: string;
-  /** Google's name for the models sharing this limit. */
-  group?: string;
-  /** "5h" or "weekly". */
-  window?: string;
-};
-
 export type Account = {
   id: string;
   email: string;
@@ -33,7 +22,7 @@ export type Account = {
     scopes: string[];
     project_id?: string;
   };
-  /** Fresh access token + identity, for `agy` CLI writes and labelling. */
+  /** Access token + identity from sign-in, for `agy` CLI writes and labelling. agy renews an expired one itself. */
   accessToken?: string;
   idToken?: string;
   /** Google's stable subject ID (`sub`), used to match Antigravity's plugin credential scope. */
@@ -41,8 +30,6 @@ export type Account = {
   expiresAt?: number;
   /** Scopes Google actually granted. Authoritative; the token file's list is not. */
   grantedScopes: string[];
-  quota?: { models: QuotaBucket[] } | null;
-  quotaCheckedAt?: string | null;
   /** When image generation ran out, from `ran-out`: Google doesn't report it. */
   imageLimit?: { resetsAt: string; recordedAt: string } | null;
   addedAt: string;
@@ -107,30 +94,6 @@ export function upsertAccount(account: Account): { account: Account; replaced: b
   store.accounts.push(account);
   writeStore(store);
   return { account, replaced: false };
-}
-
-export type FreshAccessToken = { accessToken: string; expiresAt: number };
-
-/** Record fresh quota (and any refreshed access tokens) for several accounts in one write, keyed by account id. */
-export function saveQuota(
-  snapshots: Map<string, QuotaBucket[]>,
-  checkedAt: string,
-  tokens?: Map<string, FreshAccessToken>,
-): void {
-  const store = readStore();
-  for (const account of store.accounts) {
-    const buckets = snapshots.get(account.id);
-    if (buckets) {
-      account.quota = { models: buckets };
-      account.quotaCheckedAt = checkedAt;
-    }
-    const fresh = tokens?.get(account.id);
-    if (fresh) {
-      account.accessToken = fresh.accessToken;
-      account.expiresAt = fresh.expiresAt;
-    }
-  }
-  writeStore(store);
 }
 
 export function markUsed(id: string): void {

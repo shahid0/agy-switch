@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import { login } from "./login.ts";
 import { agyTokenPath, harnessBinary, storePath, t3AcpRoot, t3SettingsPath, tildify } from "./paths.ts";
 import { carryPluginOAuth } from "./plugin-auth.ts";
-import { IMAGE_GENERATION, matchGroup, probeQuota, type QuotaGroup } from "./quota.ts";
 import {
   REQUIRED_SCOPES,
   canRunAgents,
@@ -13,12 +12,9 @@ import {
   readAccounts,
   recordImageLimit,
   removeAccount,
-  saveQuota,
   scopeLabel,
   upsertAccount,
   type Account,
-  type FreshAccessToken,
-  type QuotaBucket,
 } from "./store.ts";
 import { activeAccounts, findT3AgyDirs, openInBrowser, t3KeychainIsolation, t3SignIns, writeAgy, writeT3 } from "./write.ts";
 
@@ -27,16 +23,16 @@ agy CLI use. T3 Code and the agy CLI are switched separately; T3 Code is the def
 
 Commands
   current                   Which account T3 Code and the agy CLI use now
-  list                      Saved accounts, quota left, and which can run agents
-  pick [--for <model>]      Rank accounts by live quota left. Doesn't switch
-  quota [<account>]         Live quota for one account, or all of them
+  list                      Saved accounts, when each was last used, and which
+                            can run agents
+  pick [--for image]        Rank accounts from what agy-switch has recorded:
+                            least recently used first. Doesn't switch
   switch <account> [--cli | --both | --target t3|cli|agy|both]
                             Switch T3 Code's account by default. Add --cli for
                             the agy CLI, or --both for both
   ran-out image [<account>] --resets-in <wait>
-                            Record that image generation ran out, which Google
-                            doesn't report. Default: the account T3 Code and
-                            the agy CLI use
+                            Record that image generation ran out. Default: the
+                            account T3 Code and the agy CLI use
   add [--browser]           Sign in with Google and save the account
   remove <account>          Delete a saved account
   doctor                    Check your setup
@@ -46,15 +42,12 @@ Commands
 Add --json for JSON output. It works with every command except help and agent.
 
 For AI agents
-  Switch on your own, without asking, when the account in use doesn't have the
-  quota for the work ahead. To move to the account with the most quota:
-    agy-switch pick --for <model> --json
+  Switch only when a run stops on a quota limit, then run it again.
+  agy-switch never reads quota from Google.
+    agy-switch pick --json                    # --for image after an image call
     agy-switch switch <email> --json          # T3 Code (default)
     agy-switch switch <email> --cli --json    # the agy CLI
     agy-switch switch <email> --both --json   # both
-  Rank by the quota your runs use: --for hydrogen for Hydrogen runs,
-  --for argon for Argon runs, --for image for image generation, --for claude
-  for Claude runs.
   When an image call fails on quota, record it with agy-switch ran-out image
   --resets-in <wait>, then switch.
   More: agy-switch agent
@@ -84,7 +77,6 @@ const COMMANDS: Record<string, { flags: Record<string, "bool" | "value">; maxArg
   current: { flags: { json: "bool" }, maxArgs: 0 },
   list: { flags: { json: "bool" }, maxArgs: 0 },
   pick: { flags: { json: "bool", for: "value", all: "bool" }, maxArgs: 0 },
-  quota: { flags: { json: "bool" }, maxArgs: 1 },
   switch: { flags: { json: "bool", target: "value", t3: "bool", cli: "bool", both: "bool" }, maxArgs: 1 },
   "ran-out": { flags: { json: "bool", "resets-in": "value" }, maxArgs: 2 },
   add: { flags: { json: "bool", browser: "bool", "no-browser": "bool", timeout: "value" }, maxArgs: 0 },
@@ -99,7 +91,6 @@ const ALIASES: Record<string, string> = {
   status: "current",
   use: "switch",
   best: "pick",
-  quotas: "quota",
   rm: "remove",
   agents: "agent",
   manual: "agent",
@@ -202,60 +193,13 @@ function table(rows: string[][]) {
   for (const r of rows) console.log(r.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd());
 }
 
-/** The limit that runs out first: what an account's headroom really is. */
-function tightest(buckets: QuotaBucket[]) {
-  if (buckets.length === 0) return null;
-  const b = buckets.reduce((low, next) => (next.percentage < low.percentage ? next : low));
-  return {
-    left: b.percentage,
-    limitedBy: [b.group, b.window].filter(Boolean).join(", ") || b.name,
-    group: b.group,
-    window: b.window ?? b.name,
-    resetsAt: b.reset_time || null,
-  };
-}
+const IMAGE_GENERATION = "Image generation";
 
-const IMAGE_NOTE =
-  "Google doesn't report image generation's own limit. " +
-  "When an image call fails on quota, record it with agy-switch ran-out image --resets-in <wait>, then switch. " +
-  "Until it resets, pick --for image ranks that account last.";
+/** When image generation resets on the account, if ran-out recorded a limit that hasn't reset yet. */
+const imageLimitResetsAt = (a: Account) =>
+  a.imageLimit && Date.parse(a.imageLimit.resetsAt) > Date.now() ? a.imageLimit.resetsAt : null;
 
-/**
- * Every limit on work in `target`: an account's limits in that group and in the
- * group it shares limits with, found by name, so an account whose model list
- * didn't come back still counts. Without a target, every limit Google reports.
- */
-function limitsFor(groups: QuotaGroup[], target?: QuotaGroup): QuotaBucket[] {
-  if (!target) return groups.filter((g) => g.name !== IMAGE_GENERATION).flatMap((g) => g.buckets);
-  return groups.filter((g) => g.name === target.name || g.name === target.sharesLimitsWith).flatMap((g) => g.buckets);
-}
-
-type Live = { groups: QuotaGroup[] } | { error: string };
-
-/** Read quota from Google for every account at once and save the results. */
-async function readLiveQuota(accounts: Account[]): Promise<Map<string, Live>> {
-  const freshTokens = new Map<string, FreshAccessToken>();
-  const results = await Promise.all(
-    accounts.map(async (a): Promise<[string, Live]> => {
-      try {
-        const groups = await probeQuota(a, (token) => void freshTokens.set(a.id, token));
-        // Google doesn't report image generation's own limit, so add the one ran-out recorded.
-        if (a.imageLimit && Date.parse(a.imageLimit.resetsAt) > Date.now()) {
-          let image = groups.find((g) => g.name === IMAGE_GENERATION);
-          if (!image) groups.push((image = { name: IMAGE_GENERATION, listed: [], models: [], modelIds: [], buckets: [] }));
-          image.buckets.push({ name: "own limit", percentage: 0, reset_time: a.imageLimit.resetsAt, group: IMAGE_GENERATION });
-        }
-        return [a.id, { groups }];
-      } catch (err) {
-        return [a.id, { error: errorText(err) }];
-      }
-    }),
-  );
-  const fresh = new Map<string, QuotaBucket[]>();
-  for (const [id, r] of results) if ("groups" in r) fresh.set(id, limitsFor(r.groups));
-  if (fresh.size > 0 || freshTokens.size > 0) saveQuota(fresh, new Date().toISOString(), freshTokens);
-  return new Map(results);
-}
+const lastUsedText = (iso: string | null) => (iso ? `${span(iso)} ago` : "never");
 
 function cmdCurrent({ flags }: Parsed) {
   const active = activeAccounts(readAccounts());
@@ -266,56 +210,45 @@ function cmdCurrent({ flags }: Parsed) {
   ]);
 }
 
-async function cmdList({ flags }: Parsed) {
+function cmdList({ flags }: Parsed) {
   const accounts = readAccounts();
   if (accounts.length === 0) {
     return flags.json ? printJson([]) : console.log("No saved accounts yet. Add one with: agy-switch add");
   }
 
-  // Live, like pick: a snapshot hours old reads as fact and gets repeated.
-  const live = await readLiveQuota(accounts);
   const active = activeAccounts(accounts);
-  const rows = accounts.map((a, i) => {
-    const r = live.get(a.id)!;
-    const headroom = tightest("groups" in r ? limitsFor(r.groups) : (a.quota?.models ?? []));
-    return {
-      index: i + 1,
-      email: a.email,
-      name: a.name,
-      canRunAgents: canRunAgents(a),
-      missingScopes: missingScopes(a).map(scopeLabel),
-      active: { t3: active.t3 === a.email, agy: active.agy === a.email },
-      quota: headroom ? { left: headroom.left, limitedBy: headroom.limitedBy, resetsAt: headroom.resetsAt } : null,
-      // When Google can't be read, quota is the last snapshot and says how old it is.
-      ...("error" in r ? { quotaError: r.error, quotaCheckedAt: a.quotaCheckedAt ?? null } : {}),
-      lastUsedAt: a.lastUsedAt,
-    };
-  });
+  const rows = accounts.map((a, i) => ({
+    index: i + 1,
+    email: a.email,
+    name: a.name,
+    canRunAgents: canRunAgents(a),
+    missingScopes: missingScopes(a).map(scopeLabel),
+    active: { t3: active.t3 === a.email, agy: active.agy === a.email },
+    imageLimitResetsAt: imageLimitResetsAt(a),
+    lastUsedAt: a.lastUsedAt,
+  }));
   if (flags.json) return printJson(rows);
 
   table([
-    ["#", "EMAIL", "NAME", "QUOTA LEFT", "CAN RUN AGENTS", "IN USE BY"],
+    ["#", "EMAIL", "NAME", "LAST USED", "CAN RUN AGENTS", "IN USE BY", "IMAGES"],
     ...rows.map((r) => [
       String(r.index),
       r.email,
       r.name,
-      !r.quota
-        ? "unknown"
-        : "quotaError" in r
-          ? `${r.quota.left}%, ${r.quotaCheckedAt ? `${span(r.quotaCheckedAt)} old` : "old"}`
-          : `${r.quota.left}%`,
+      lastUsedText(r.lastUsedAt),
       r.canRunAgents ? "yes" : `no, missing ${r.missingScopes.join(", ")}`,
       [r.active.t3 && "T3 Code", r.active.agy && "agy CLI"].filter(Boolean).join(", "),
+      r.imageLimitResetsAt ? `ran out, resets in ${span(r.imageLimitResetsAt)}` : "",
     ]),
   ]);
-  const failed = rows.filter((r) => "quotaError" in r);
-  console.log("\nQuota left is each account's tightest limit, read live from Google.");
-  if (failed.length > 0) {
-    console.log(`Couldn't read live quota for ${plural(failed.length, "account")}: ${failed[0].quotaError}`);
-  }
 }
 
-async function cmdPick({ flags }: Parsed) {
+/**
+ * Ranks accounts from what agy-switch has recorded, never from Google: with
+ * --for image, accounts whose image generation ran out go last; then accounts
+ * in use go after the rest; then the least recently used comes first.
+ */
+function cmdPick({ flags }: Parsed) {
   const accounts = readAccounts();
   if (accounts.length === 0) throw noAccounts();
   const pool = flags.all ? accounts : accounts.filter(canRunAgents);
@@ -326,140 +259,56 @@ async function cmdPick({ flags }: Parsed) {
       "none_can_run_agents",
     );
   }
-
-  const live = await readLiveQuota(pool);
-  const query = typeof flags.for === "string" ? flags.for : undefined;
-  let target: QuotaGroup | undefined;
-  if (query) {
-    const read = [...live.values()].filter((r): r is { groups: QuotaGroup[] } => "groups" in r);
-    // An account whose model list came back knows which models each group covers.
-    const sample = read.find((r) => r.groups.some((g) => g.modelIds.length > 0)) ?? read[0];
-    if (sample) {
-      const hits = matchGroup(sample.groups, query);
-      const names = sample.groups.map((g) => g.name);
-      if (hits.length === 0) {
-        throw new CliError(`No model group matches "${query}". Groups: ${names.join(", ")}.`, 2, "no_match", { groups: names });
-      }
-      if (hits.length > 1) {
-        const options = hits.map((g) => g.name);
-        throw new CliError(`"${query}" matches more than one model group: ${options.join(", ")}. Be more specific.`, 2, "ambiguous", {
-          candidates: options,
-        });
-      }
-      target = hits[0];
-    }
+  const forImage = typeof flags.for === "string";
+  if (forImage && !/^images?$/i.test(flags.for as string)) {
+    throw new CliError(
+      `pick doesn't read quota, so it ranks only for image generation, from ran-out records. Use --for image, or leave --for out.`,
+      2,
+      "no_match",
+      { groups: [IMAGE_GENERATION] },
+    );
   }
 
-  const group = target?.name;
   const active = activeAccounts(accounts);
+  const usedAt = (iso: string | null) => (iso ? Date.parse(iso) : 0);
   const candidates = pool
     .map((a) => {
-      const r = live.get(a.id)!;
-      const headroom = tightest("groups" in r ? limitsFor(r.groups, target) : []);
+      const inUse = { t3: active.t3 === a.email, agy: active.agy === a.email };
       return {
         email: a.email,
         name: a.name,
-        quotaLeft: headroom?.left ?? null,
-        limitedBy: headroom?.limitedBy ?? null,
-        // The window alone reads clearly only when the limit is the ranked group's own.
-        shown: headroom ? (headroom.group === group ? headroom.window : headroom.limitedBy) : null,
-        resetsAt: headroom?.resetsAt ?? null,
-        active: { t3: active.t3 === a.email, agy: active.agy === a.email },
+        active: inUse,
+        imageLimitResetsAt: imageLimitResetsAt(a),
         lastUsedAt: a.lastUsedAt,
         ...(flags.all ? { canRunAgents: canRunAgents(a), missingScopes: missingScopes(a).map(scopeLabel) } : {}),
-        ...("error" in r ? { quotaError: r.error } : {}),
       };
     })
-    .sort((x, y) => (y.quotaLeft ?? -1) - (x.quotaLeft ?? -1));
+    .sort(
+      (x, y) =>
+        (forImage ? Number(Boolean(x.imageLimitResetsAt)) - Number(Boolean(y.imageLimitResetsAt)) : 0) ||
+        Number(x.active.t3 || x.active.agy) - Number(y.active.t3 || y.active.agy) ||
+        usedAt(x.lastUsedAt) - usedAt(y.lastUsedAt),
+    );
 
-  const rankedBy = group ?? "tightest limit across all model groups";
-  const note = group === IMAGE_GENERATION ? IMAGE_NOTE : undefined;
-  if (flags.json) {
-    return printJson({
-      rankedBy,
-      candidates: candidates.map(({ shown, ...c }) => c),
-      ...(note ? { note } : {}),
-      next: "agy-switch switch <email> --json",
-    });
-  }
+  const rankedBy = `${forImage ? "image generation not run out, then " : ""}not in use, then least recently used`;
+  if (flags.json) return printJson({ rankedBy, candidates, next: "agy-switch switch <email> --json" });
 
-  console.log(
-    group
-      ? `Ranked by quota left on ${group}, read live from Google:\n`
-      : "Ranked by quota left on each account's tightest limit, read live from Google:\n",
-  );
+  console.log(`Ranked by ${rankedBy}, from agy-switch's own records. agy-switch doesn't read quota.\n`);
   table(
     candidates.map((c, i) => [
       `${i + 1}`,
       c.email,
-      c.quotaLeft === null ? "unknown" : `${c.quotaLeft}%`,
-      c.quotaLeft === null
-        ? c.quotaError
-          ? `couldn't read quota: ${c.quotaError}`
-          : "Google reported no quota for this group"
-        : `${c.shown}${c.resetsAt && c.quotaLeft < 100 ? `, resets in ${span(c.resetsAt)}` : ""}`,
-      [inUseBy(c.active), "canRunAgents" in c && !c.canRunAgents && "can't run agents"].filter(Boolean).join(", "),
+      `last used ${lastUsedText(c.lastUsedAt)}`,
+      [
+        inUseBy(c.active),
+        c.imageLimitResetsAt && `image generation resets in ${span(c.imageLimitResetsAt)}`,
+        "canRunAgents" in c && !c.canRunAgents && "can't run agents",
+      ]
+        .filter(Boolean)
+        .join(", "),
     ]),
   );
-  if (note) console.log(`\n${note}`);
   console.log("\nSwitch with: agy-switch switch <email>");
-}
-
-async function cmdQuota({ args, flags }: Parsed) {
-  const accounts = readAccounts();
-  if (accounts.length === 0) throw noAccounts();
-  const subset = args[0] ? [resolveAccount(args[0], accounts)] : accounts;
-  const live = await readLiveQuota(subset);
-
-  const results = subset.map((a) => {
-    const r = live.get(a.id)!;
-    if ("error" in r) return { email: a.email, ok: false as const, error: r.error };
-    return {
-      email: a.email,
-      ok: true as const,
-      ...(canRunAgents(a) ? {} : { canRunAgents: false }),
-      groups: r.groups.map((g) => ({
-        name: g.name,
-        ...(g.models.length > 0 ? { models: g.models.join(", ") } : {}),
-        ...(g.sharesLimitsWith ? { sharesLimitsWith: g.sharesLimitsWith } : {}),
-        left: g.buckets.length > 0 ? Math.min(...g.buckets.map((b) => b.percentage)) : null,
-        windows: g.buckets.map((b) => ({ window: b.window ?? b.name, left: b.percentage, resetsAt: b.reset_time || null })),
-        ...(g.name === IMAGE_GENERATION ? { note: IMAGE_NOTE } : {}),
-      })),
-    };
-  });
-  if (results.every((r) => !r.ok)) process.exitCode = 1;
-  if (flags.json) return printJson(results);
-
-  for (const r of results) {
-    console.log(`${r.email}${"canRunAgents" in r ? "  (can't run agents: missing aicode)" : ""}`);
-    if (!r.ok) {
-      console.log(`  Couldn't read quota: ${r.error}\n`);
-      continue;
-    }
-    table(
-      r.groups.map((g) => [
-        `  ${g.name}`,
-        [
-          g.windows.length > 0
-            ? g.windows
-                .map((w) => `${w.window} ${w.left}%${w.left < 100 && w.resetsAt ? ` (resets in ${span(w.resetsAt)})` : ""}`)
-                .join("   ")
-            : "own limit not reported by Google",
-          g.sharesLimitsWith && `also limited by ${g.sharesLimitsWith}`,
-        ]
-          .filter(Boolean)
-          .join(", "),
-      ]),
-    );
-    console.log("");
-  }
-
-  const legend = results.find((r) => r.ok && r.groups.some((g) => g.models));
-  if (legend?.ok) {
-    console.log("Models in each group:");
-    table(legend.groups.filter((g) => g.models).map((g) => [`  ${g.name}`, g.models!]));
-  }
 }
 
 type SwitchTarget = "t3" | "agy" | "both";
@@ -567,7 +416,7 @@ export function parseWait(text: string): number | null {
 function cmdRanOut({ args, flags }: Parsed) {
   if (args[0]?.toLowerCase() !== "image") {
     throw usage(
-      "ran-out records image generation only, such as: agy-switch ran-out image --resets-in 4h57m19s. Google reports every other limit itself.",
+      "ran-out records image generation only, such as: agy-switch ran-out image --resets-in 4h57m19s.",
     );
   }
   const wait = typeof flags["resets-in"] === "string" ? parseWait(flags["resets-in"]) : null;
@@ -639,8 +488,6 @@ async function cmdAdd({ flags }: Parsed) {
     googleUserId: result.googleUserId,
     expiresAt: result.expiresAt,
     grantedScopes: result.grantedScopes,
-    quota: null,
-    quotaCheckedAt: null,
     addedAt: new Date().toISOString(),
     lastUsedAt: null,
   });
@@ -740,7 +587,6 @@ const RUN: Record<string, (p: Parsed) => void | Promise<void>> = {
   current: cmdCurrent,
   list: cmdList,
   pick: cmdPick,
-  quota: cmdQuota,
   switch: cmdSwitch,
   "ran-out": cmdRanOut,
   add: cmdAdd,

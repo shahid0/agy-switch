@@ -9,7 +9,6 @@ import {
   readAccounts,
   recordImageLimit,
   removeAccount,
-  saveQuota,
   scopeLabel,
   upsertAccount,
   type Account,
@@ -37,8 +36,6 @@ const base = (over: Partial<Account> = {}): Account => ({
     scopes: [],
   },
   grantedScopes: SCOPES,
-  quota: null,
-  quotaCheckedAt: null,
   addedAt: new Date().toISOString(),
   lastUsedAt: null,
   ...over,
@@ -92,18 +89,6 @@ describe("store", () => {
   test("leaves no temp file behind after a write", () => {
     upsertAccount(base());
     expect(readdirSync(join(HOME, ".agy-switch")).filter((f) => f.includes(".tmp-"))).toEqual([]);
-  });
-
-  test("saveQuota records every snapshot in one pass and skips unknown ids", () => {
-    const a = upsertAccount(base({ email: "q1@example.com" })).account;
-    const b = upsertAccount(base({ email: "q2@example.com" })).account;
-    const bucket = { name: "3p-5h", percentage: 40, reset_time: "", group: "Claude and GPT models", window: "5h" };
-    saveQuota(new Map([[a.id, [bucket]], ["nobody", [bucket]]]), "2026-01-01T00:00:00.000Z");
-    const [savedA, savedB] = readAccounts();
-    expect(savedA.quota?.models).toEqual([bucket]);
-    expect(savedA.quotaCheckedAt).toBe("2026-01-01T00:00:00.000Z");
-    expect(savedB.id).toBe(b.id);
-    expect(savedB.quota).toBeNull();
   });
 });
 

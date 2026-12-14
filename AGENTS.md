@@ -3,33 +3,34 @@
 agy-switch switches the Google Antigravity account that T3 Code and the `agy`
 CLI use. T3 Code and the agy CLI are switched separately, and T3 Code is the
 default.
-It's there so you can keep working without the user, overnight too, when an
-account runs low on quota.
+It's there so you can keep working without the user, overnight too, when a run
+stops on a quota limit.
+
+agy-switch never reads quota from Google. Earlier versions read every account's
+quota from Google's internal Antigravity endpoints on each `pick`, all at once,
+and an account was banned on 2026-12-14, most likely for it. Don't read quota
+any other way either: no scripts against those endpoints, no loops that start
+agy runs only to see whether an account still works.
 
 ## When to switch
 
-Switch on your own, without asking, when the account in use doesn't have the
-quota for the work ahead.
+Switch only when a run stops on a quota limit, then run it again.
 
 You can switch in the middle of a batch too. Sessions already running keep the
 account they started with. When one refreshes its sign-in, within the hour, it
 writes that account back. Before each batch, check agy-switch current, and
 switch again if it changed back.
 
-Rank by the quota your runs use: `--for hydrogen` for Hydrogen runs,
-`--for argon` for Argon runs, `--for image` for image generation, `--for claude`
-for Claude runs.
-
-1. Before a batch of runs, check the quota they use:
-   `agy-switch pick --for <model> --json`.
-2. If the account in use (`active.t3: true` for T3 Code runs, or
-   `active.agy: true` for agy CLI runs) can't cover the batch, switch to the
-   best candidate before you start (see Switch).
-3. If it runs low partway through, switch before you start the next run.
-4. If a run still stops on a quota limit, switch and run it again. When an
+1. Before a batch of runs, check which account is in use:
+   `agy-switch current --json`.
+2. If a run stops on a quota limit, don't start the next one. Run
+   `agy-switch pick --json` (`--for image` when an image call failed), switch
+   to the first candidate (see Switch), and run the stopped run again. When an
    image call fails on quota, record it with
-   `agy-switch ran-out image --resets-in <wait>`, then switch.
-5. In your next message or report, say which account is in use now and what it
+   `agy-switch ran-out image --resets-in <wait>` before you pick.
+3. If the run stops on a quota limit again on the new account, stop and tell
+   the user. Don't cycle through every account.
+4. In your next message or report, say which account is in use now and what it
    replaced.
 
 ## Commands
@@ -40,14 +41,13 @@ terminal, the JSON comes on one line.
 | To | Run |
 | :-- | :-- |
 | See which account each app uses | `agy-switch current --json` |
-| Find the account with the most quota | `agy-switch pick --json` |
-| Find the account with the most quota for one kind of run | `agy-switch pick --for hydrogen --json` |
-| See quota on every account | `agy-switch quota --json` |
+| Find the account to switch to | `agy-switch pick --json` |
+| Find the account to switch to after an image call failed | `agy-switch pick --for image --json` |
 | Switch T3 Code (default) | `agy-switch switch <email> --json` |
 | Switch the agy CLI | `agy-switch switch <email> --cli --json` |
 | Switch both T3 Code and the agy CLI | `agy-switch switch <email> --both --json` |
 | Record that image generation ran out | `agy-switch ran-out image --resets-in <wait> --json` |
-| List saved accounts with live quota | `agy-switch list --json` |
+| List saved accounts | `agy-switch list --json` |
 
 An account can also be given as the start of its email, its name, or its number
 in `list`. Prefer the full email: it can't match two accounts.
@@ -63,20 +63,18 @@ $ agy-switch current --json
 uses when you run it yourself, such as in a terminal. `null` means there's no
 sign-in, or one that isn't a saved account.
 
-## Which account has the most quota?
+## Which account to switch to?
 
 ```sh
 $ agy-switch pick --json
 {
-  "rankedBy": "tightest limit across all model groups",
+  "rankedBy": "not in use, then least recently used",
   "candidates": [
     {
       "email": "ben@example.com",
       "name": "Ben",
-      "quotaLeft": 75,
-      "limitedBy": "Claude and GPT models, 5h",
-      "resetsAt": "2026-11-10T14:12:00Z",
       "active": {"t3": false, "agy": false},
+      "imageLimitResetsAt": null,
       "lastUsedAt": "2026-11-07T09:00:00.000Z"
     }
   ],
@@ -84,34 +82,21 @@ $ agy-switch pick --json
 }
 ```
 
-- `pick` reads quota live from Google and ranks best first. It never switches.
+- `pick` ranks from agy-switch's own records only, best first. It never
+  switches and never reads quota.
+- Accounts not in use come first, then the one switched to longest ago.
+  `lastUsedAt: null` means agy-switch never switched to it, and ranks first.
+- `--for image` also puts accounts whose image generation ran out last, until
+  `imageLimitResetsAt`. `--for` takes nothing else.
 - It leaves out accounts that can't run agents. `--all` includes them.
-- Google limits each model group over a 5-hour window, a weekly one, or both.
-  `quotaLeft` is the percent left on the tightest of them, `limitedBy` names
-  it, and `resetsAt` says when it refills.
-- `--for <model>` ranks by one model group. It understands names like
-  `hydrogen`, `argon`, `image`, `claude`, `gpt`, `gemini` and `"Gemini 3 Pro"`,
-  and model ids like `gemini-4-hydrogen-high`.
-- With `--for image`, `note` says what the ranking can't see.
-- `quotaLeft: null` with a `quotaError` means Google couldn't be read for that
-  account.
 
-Choose by what the user said first, such as an account or a model they named.
-Then quota, then `resetsAt`, then `lastUsedAt`.
+Choose by what the user said first, such as an account they named. Then the
+order `pick` gives.
 
-## Which `--for` to use
+## When image generation runs out
 
-| Work | Run | Ranks by |
-| :-- | :-- | :-- |
-| Hydrogen runs | `pick --for hydrogen` | Gemini Models, the limits every Gemini Flash and Gemini Pro model shares |
-| Argon runs | `pick --for argon` | Gemini 4 Argon, Argon's own weekly limit |
-| Image generation | `pick --for image` | The Gemini Models limits, which image generation uses too |
-| Claude runs | `pick --for claude` | Claude and GPT models, the limits Claude and GPT-OSS share |
-
-Image generation also has a limit of its own, which Google doesn't report. So
-an image call can fail with `429 RESOURCE_EXHAUSTED` even on the account
-`--for image` ranks first. In one test, 13 images used up an account's image
-limit in about 5 minutes while its Gemini Models group still had 36% left.
+Image generation has a limit of its own. An image call that fails on it
+returns `429 RESOURCE_EXHAUSTED`.
 
 When an image call fails on quota, record it with
 `agy-switch ran-out image --resets-in <wait>`, then switch. `<wait>` is the
@@ -131,8 +116,7 @@ $ agy-switch ran-out image --resets-in 4h57m19s --json
 ```
 
 Until it resets, `pick --for image` ranks that account last, with
-`quotaLeft: 0` and `limitedBy: "Image generation"`. Then run only the missing
-images again.
+`imageLimitResetsAt` set. Then run only the missing images again.
 
 ## Switch
 
@@ -166,66 +150,10 @@ $ agy-switch switch ben@example.com --json
 Then tell the user which account is now in use, which app changed and what it
 used before (`previous`), and the note.
 
-## How much quota does each account have?
-
-```sh
-$ agy-switch quota --json
-[
-  {
-    "email": "ana@example.com",
-    "ok": true,
-    "groups": [
-      {
-        "name": "Gemini Models",
-        "models": "Gemini 2.5 Pro, Gemini 3 Flash, Gemini 3.8 Flash, Gemini 4 Hydrogen",
-        "left": 36,
-        "windows": [
-          {"window": "weekly", "left": 77, "resetsAt": "2026-11-17T07:45:00Z"},
-          {"window": "5h", "left": 36, "resetsAt": "2026-11-13T12:30:00Z"}
-        ]
-      },
-      {
-        "name": "Claude and GPT models",
-        "models": "Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B",
-        "left": 90,
-        "windows": [
-          {"window": "weekly", "left": 95, "resetsAt": "2026-11-16T09:00:00Z"},
-          {"window": "5h", "left": 90, "resetsAt": "2026-11-13T11:00:00Z"}
-        ]
-      },
-      {
-        "name": "Gemini 4 Argon",
-        "models": "Gemini 4 Argon",
-        "left": 99,
-        "windows": [
-          {"window": "weekly", "left": 99, "resetsAt": "2026-11-17T06:31:00Z"}
-        ]
-      },
-      {
-        "name": "Image generation",
-        "models": "Gemini 3.1 Flash Image",
-        "sharesLimitsWith": "Gemini Models",
-        "left": null,
-        "windows": [],
-        "note": "Google doesn't report image generation's own limit. When an image call fails on quota, …"
-      }
-    ]
-  }
-]
-```
-
-- A group's `left` is its tightest window. Use this for questions like "how
-  much Claude quota is left?". It changes nothing.
-- `models` lists the models in the group, as Google names them.
-- `sharesLimitsWith` names a group whose limits apply too. Image generation's
-  `left` is `null` because Google doesn't report its own limit. After
-  `ran-out image`, it has an `own limit` window at 0% until it resets.
-
 ## Accounts that can't run agents
 
 Google grants the `aicode` permission only at sign-in, and Antigravity needs it
-to run agents. An account signed in without it still shows quota and models,
-but T3 Code can't use it. `list` and `pick --all` show `canRunAgents: false` and
+to run agents. T3 Code can't use an account signed in without it. `list` and `pick --all` show `canRunAgents: false` and
 `missingScopes: ["aicode"]`.
 
 Only `agy-switch add` fixes this: the user signs in again in a browser and
@@ -242,7 +170,7 @@ stdout. Without it, the message goes to stderr.
 | 2 | `ambiguous` | `candidates` lists the matches. Ask the user which one they mean |
 | 2 | `not_found` | Run `list` and check the account |
 | 2 | `cannot_run_agents` | Tell the user the account needs `agy-switch add`. Don't quietly pick another one |
-| 2 | `no_match` | `--for` matched no model group. `groups` lists them |
+| 2 | `no_match` | `pick --for` takes only `image`. Leave `--for` out otherwise |
 | 2 | `usage`, `no_accounts`, `none_can_run_agents` | Fix the command, or tell the user to add an account |
 | 1 | `failed`, `no_t3_signin`, `missing_permission` | Report the message. Don't retry blindly |
 
@@ -262,8 +190,8 @@ different account without saying so.
   `agy-switch current` and switch with `agy-switch switch <email>`. For
   terminal `agy` CLI runs, check `agy` and switch with `--cli`.
 - **That every account can run agents.** Check `canRunAgents`.
-- **That Google reports every limit.** It doesn't report image generation's own
-  limit. See Which `--for` to use.
+- **That agy-switch knows quota.** It never reads it. A run that stops on a
+  quota limit is the only signal. Don't add a check of your own.
 - **That editing the files works the same.** Use the commands. The account file
   is written atomically, and a hand edit skips every check. On macOS the agy CLI
   reads its keychain item before its file, so editing the file alone changes

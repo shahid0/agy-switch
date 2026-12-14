@@ -7,9 +7,9 @@ one command. T3 Code and the agy CLI are switched separately; T3 Code is the
 default. You can run it yourself or let an AI agent drive it.
 
 Switching by hand means signing in again in a browser and copying token files
-between folders. agy-switch keeps your accounts, reads their quota from Google,
-and switches with one command, so an agent can keep working, overnight too,
-when an account runs low.
+between folders. agy-switch keeps your accounts and switches with one command,
+so an agent can keep working, overnight too, when a run stops on a quota limit.
+It never reads quota from Google: see [Why there's no quota check](#why-theres-no-quota-check).
 
 agy-switch isn't affiliated with Google or T3 Code.
 
@@ -29,8 +29,8 @@ agy-switch doctor
 
 ```sh
 agy-switch add                              # sign in with Google and save the account
-agy-switch list                             # saved accounts and their quota
-agy-switch pick                             # rank accounts by live quota
+agy-switch list                             # saved accounts and when each was last used
+agy-switch pick                             # rank accounts, least recently used first
 agy-switch switch ben@example.com           # switch T3 Code (default)
 agy-switch switch ben@example.com --cli     # switch the agy CLI
 agy-switch switch ben@example.com --both    # switch both
@@ -41,11 +41,10 @@ agy-switch switch ben@example.com --both    # switch both
 | Command | What it does |
 | :-- | :-- |
 | `current` | Shows which account T3 Code and the agy CLI use now |
-| `list` | Lists saved accounts, their live quota left, and which can run agents |
-| `pick [--for <model>] [--all]` | Ranks accounts by live quota left. Doesn't switch |
-| `quota [<account>]` | Reads live quota for one account, or all of them |
+| `list` | Lists saved accounts, when each was last used, and which can run agents |
+| `pick [--for image] [--all]` | Ranks accounts from agy-switch's own records: not in use first, then least recently used. Doesn't switch |
 | `switch <account> [--cli \| --both \| --target t3\|cli\|agy\|both]` | Switches T3 Code by default. Add `--cli` for the agy CLI, or `--both` for both |
-| `ran-out image [<account>] --resets-in <wait>` | Records that image generation ran out, which Google doesn't report. Default: the account T3 Code and the agy CLI use |
+| `ran-out image [<account>] --resets-in <wait>` | Records that image generation ran out. Default: the account T3 Code and the agy CLI use |
 | `add [--browser] [--timeout <seconds>]` | Signs in with Google and saves the account |
 | `remove <account>` | Deletes a saved account |
 | `doctor` | Checks your setup |
@@ -59,36 +58,28 @@ agy-switch switch ben@example.com --both    # switch both
 `agy-switch agent` prints a manual written for agents, the same text as
 [AGENTS.md](AGENTS.md). It covers when to switch, the JSON each command returns,
 what each error code means, and what to tell the user. The short version:
-switch on your own, without asking, when the account in use doesn't have the
-quota for the work ahead.
+switch only when a run stops on a quota limit, then run it again.
 
 ```sh
-agy-switch pick --for hydrogen --json   # live ranking for Hydrogen runs, best first
-agy-switch switch <email> --json        # move to the best one
+agy-switch pick --json                  # not in use first, then least recently used
+agy-switch switch <email> --json        # move to it
 ```
 
-Rank by the quota your runs use: `--for hydrogen` for Hydrogen runs,
-`--for argon` for Argon runs, `--for image` for image generation, `--for claude`
-for Claude runs.
-
-## Quota groups
-
-Google puts models that share limits in a group, and limits each group over a
-5-hour window, a weekly one, or both. `quota` shows every group with its models:
-
-| Group | Models |
-| :-- | :-- |
-| Gemini Models | Gemini Flash and Gemini Pro models, Gemini 4 Hydrogen |
-| Claude and GPT models | Claude Opus, Claude Sonnet, GPT-OSS |
-| Gemini 4 Argon | Gemini 4 Argon |
-| Image generation | Gemini 3.1 Flash Image |
-
-Image generation uses the Gemini Models limits and has one of its own, which
-Google doesn't report. So an image call can fail on quota while Gemini Models
-still has quota left. When an image call fails on quota, record it with
+When an image call fails on quota, record it with
 `agy-switch ran-out image --resets-in <wait>`, then switch. `<wait>` is the time
 in the error, such as 4h57m19s. Until it resets, `pick --for image` ranks that
 account last.
+
+## Why there's no quota check
+
+Earlier versions read every saved account's quota live from Google's internal
+Antigravity endpoints on each `pick`, `list` and `quota`, all at once, from one
+IP, posing as the Antigravity app. Only the Antigravity app is meant to call
+those endpoints. An account was banned on 2026-12-14, most likely for this. So
+agy-switch no longer calls them, and `quota` is gone. `pick` ranks only from
+what agy-switch records itself: which account is in use, when each was last
+switched to, and image limits recorded with `ran-out`. Check quota in the
+Antigravity app.
 
 ## Signing in
 
@@ -105,7 +96,7 @@ the sign-in exchange itself. If that file lives somewhere else, set
 
 Google grants the `aicode` permission only when you approve it at sign-in, and
 Antigravity needs it to run agents. Accounts signed in through other tools often
-lack it: they show quota and models, then fail in T3 Code. `list` shows which
+lack it, and then fail in T3 Code. `list` shows which
 accounts can run agents, and `switch` refuses the ones that can't before it
 changes anything. To fix one, add it again with `agy-switch add`.
 
@@ -130,9 +121,9 @@ printf 'add-generic-password -U -s gemini -a antigravity -w %s\n' "$(cat ~/.agy-
 Like the agy CLI, agy-switch sends the sign-in to `security` on stdin, so it never
 shows in the process list.
 
-agy-switch connects only to Google, for sign-in, account details and quota.
-Quota comes from Google's internal Antigravity endpoints, which can change
-without notice.
+agy-switch connects to the network only in `add`, to sign in and learn which
+Google account signed in. `switch` copies the saved sign-in and never refreshes
+it: the agy CLI renews an expired access token itself, on its own schedule.
 
 ## Exit codes
 

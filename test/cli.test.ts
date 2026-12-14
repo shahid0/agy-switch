@@ -29,57 +29,10 @@ const account = (key: string, over: Partial<Account> = {}): Account => ({
     scopes: [],
   },
   grantedScopes: SCOPES,
-  quota: null,
-  quotaCheckedAt: null,
   addedAt: "2026-01-01T00:00:00.000Z",
   lastUsedAt: null,
   ...over,
 });
-
-/**
- * Google, faked: each account's Gemini Models 5h limit is `gemini5h[key]`, its
- * other limits 100%. The model list fails for the accounts in `noModels`.
- */
-function fakeGoogle(gemini5h: Record<string, number>, noModels: string[] = []) {
-  const full = { remainingFraction: 1, resetTime: "2026-11-13T13:00:00Z" };
-  spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    if (url.endsWith("/token")) {
-      const key = new URLSearchParams(String(init?.body)).get("refresh_token")!.slice("rt-".length);
-      return Response.json({ access_token: `at-${key}`, expires_in: 3600 });
-    }
-    const key = new Headers(init?.headers).get("Authorization")!.slice("Bearer at-".length);
-    const gemini = { remainingFraction: gemini5h[key], resetTime: "2026-11-13T12:30:00Z" };
-    if (url.endsWith(":retrieveUserQuotaSummary")) {
-      return Response.json({
-        groups: [
-          {
-            displayName: "Gemini Models",
-            description: "Models within this group: Gemini Flash, Gemini Pro",
-            buckets: [{ bucketId: "gemini-5h", window: "5h", ...gemini }],
-          },
-          {
-            displayName: "Claude and GPT models",
-            description: "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
-            buckets: [{ bucketId: "3p-5h", window: "5h", ...full }],
-          },
-        ],
-      });
-    }
-    if (url.endsWith(":fetchAvailableModels")) {
-      if (noModels.includes(key)) return new Response("", { status: 503 });
-      return Response.json({
-        models: {
-          "gemini-4-hydrogen-high": { displayName: "Gemini 4 Hydrogen (High)", quotaInfo: gemini },
-          "gemini-3.1-flash-image": { displayName: "Gemini 3.1 Flash Image", quotaInfo: gemini },
-          "claude-opus-5-5-high": { displayName: "Claude Opus 5.5 (High)", quotaInfo: full },
-        },
-        imageGenerationModelIds: ["gemini-3.1-flash-image"],
-      });
-    }
-    throw new Error(`unexpected request to ${url}`);
-  }) as typeof fetch);
-}
 
 describe("parseArgs", () => {
   test("a flag before the account doesn't swallow it", () => {
@@ -159,6 +112,8 @@ describe("resolveAccount", () => {
 describe("commands", () => {
   let home: string;
   let printed: string[];
+  /** Fails any network call: only add reaches Google, to sign in. */
+  let network: ReturnType<typeof spyOn>;
   /** The agy folder in T3 Code's profile, where its Gemini runs read their sign-in. */
   const t3Dir = () => join(home, ".t3/userdata/providers/antigravity/i1/antigravity-acp");
   const t3File = () => join(t3Dir(), "antigravity-oauth-token");
@@ -194,6 +149,9 @@ describe("commands", () => {
     printed = [];
     spyOn(console, "log").mockImplementation((line) => void printed.push(String(line)));
     spyOn(console, "error").mockImplementation((line) => void printed.push(String(line)));
+    network = spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL) => {
+      throw new Error(`unexpected network call to ${String(input)}`);
+    }) as unknown as typeof fetch);
   });
 
   afterEach(() => {
@@ -450,141 +408,104 @@ describe("commands", () => {
     });
   });
 
-  test("quota reads Google's model groups live and saves them", async () => {
-    spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/token")) return Response.json({ access_token: "at", expires_in: 3600 });
-      if (url.endsWith(":retrieveUserQuotaSummary")) {
-        return Response.json({
-          groups: [
-            {
-              displayName: "Claude and GPT models",
-              description: "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
-              buckets: [
-                { bucketId: "3p-weekly", window: "weekly", remainingFraction: 0.95, resetTime: "2026-11-16T09:00:00Z" },
-                { bucketId: "3p-5h", window: "5h", remainingFraction: 0.9, resetTime: "2026-11-10T11:00:00Z" },
-              ],
-            },
-          ],
-        });
-      }
-      throw new Error(`unexpected request to ${url}`);
-    }) as typeof fetch);
+  const saveAccounts = (accounts: Account[]) =>
+    writeFileSync(join(home, ".agy-switch/accounts.json"), JSON.stringify({ version: 1, accounts }));
+  const soon = () => ({ resetsAt: new Date(Date.now() + 3_600_000).toISOString(), recordedAt: new Date().toISOString() });
 
-    await main(["quota", "ana", "--json"]);
-    expect(JSON.parse(printed[0])).toEqual([
-      {
-        email: "ana@example.com",
-        ok: true,
-        groups: [
-          {
-            name: "Claude and GPT models",
-            models: "Claude Opus, Claude Sonnet, GPT-OSS",
-            left: 90,
-            windows: [
-              { window: "weekly", left: 95, resetsAt: "2026-11-16T09:00:00Z" },
-              { window: "5h", left: 90, resetsAt: "2026-11-10T11:00:00Z" },
-            ],
-          },
-        ],
-      },
-    ]);
-    const saved = JSON.parse(readFileSync(join(home, ".agy-switch/accounts.json"), "utf8")).accounts[0];
-    expect(saved.quota.models.map((b: { name: string }) => b.name)).toEqual(["3p-weekly", "3p-5h"]);
-    expect(saved.quotaCheckedAt).toBeTruthy();
-    expect(saved.accessToken).toBe("at");
-    expect(saved.expiresAt).toBeGreaterThan(Date.now());
+  test("no command but add reaches the network: current, list, pick, switch, ran-out and doctor stay local", async () => {
+    agyUses("ana");
+    for (const argv of [
+      ["current", "--json"],
+      ["list", "--json"],
+      ["list"],
+      ["pick", "--json"],
+      ["pick", "--for", "image"],
+      ["switch", "ben", "--json"],
+      ["switch", "ana", "--both", "--json"],
+      ["ran-out", "image", "--resets-in", "1h", "--json"],
+      ["doctor", "--json"],
+    ]) {
+      await main(argv);
+    }
+    expect(network).not.toHaveBeenCalled();
   });
 
-  test("quota names each group's models and lists image generation, whose own limit Google doesn't report", async () => {
-    fakeGoogle({ ana: 0.36 });
-    await main(["quota", "ana", "--json"]);
-    expect(JSON.parse(printed[0])[0].groups).toEqual([
-      {
-        name: "Gemini Models",
-        models: "Gemini 4 Hydrogen",
-        left: 36,
-        windows: [{ window: "5h", left: 36, resetsAt: "2026-11-13T12:30:00Z" }],
-      },
-      {
-        name: "Claude and GPT models",
-        models: "Claude Opus 5.5",
-        left: 100,
-        windows: [{ window: "5h", left: 100, resetsAt: "2026-11-13T13:00:00Z" }],
-      },
-      {
-        name: "Image generation",
-        models: "Gemini 3.1 Flash Image",
-        sharesLimitsWith: "Gemini Models",
-        left: null,
-        windows: [],
-        note: expect.stringContaining("Google doesn't report image generation's own limit"),
-      },
+  test("the quota command is gone", async () => {
+    await main(["quota", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[0]).error.code).toBe("usage");
+  });
+
+  test("pick ranks accounts not in use first, least recently used first, never used before any", async () => {
+    saveAccounts([
+      account("ana", { lastUsedAt: "2026-12-01T00:00:00.000Z" }),
+      account("ben", { lastUsedAt: "2026-12-10T00:00:00.000Z" }),
+      account("dan", { lastUsedAt: "2026-12-05T00:00:00.000Z" }),
+      account("eve"),
+      account("cleo", { grantedScopes: SCOPES.slice(0, 2) }),
     ]);
+    await main(["pick", "--json"]);
+    const out = JSON.parse(printed[0]);
+    expect(out.rankedBy).toBe("not in use, then least recently used");
+    // ana is in use by T3 Code, so it goes last though it was used longest ago; cleo can't run agents.
+    expect(out.candidates.map((c: { email: string }) => c.email)).toEqual([
+      "eve@example.com",
+      "dan@example.com",
+      "ben@example.com",
+      "ana@example.com",
+    ]);
+    expect(out.candidates[3].active).toEqual({ t3: true, agy: false });
   });
 
   test("ran-out image records the limit for the account in use, and pick --for image ranks it last", async () => {
-    agyUses("ana");
+    agyUses("ben");
+    writeFileSync(t3File(), JSON.stringify({ token: { refresh_token: "rt-ben" } }));
     await main(["ran-out", "image", "--resets-in", "4h57m19.81s", "--json"]);
     const recorded = JSON.parse(printed[0]);
-    expect(recorded).toMatchObject({ ranOut: "Image generation", account: "ana@example.com" });
+    expect(recorded).toMatchObject({ ranOut: "Image generation", account: "ben@example.com" });
     expect(Date.parse(recorded.resetsAt) - Date.now()).toBeWithin(17_830_000, 17_840_000);
 
+    writeFileSync(t3File(), JSON.stringify({ token: { refresh_token: "rt-ana" } }));
+    agyUses("ana");
     printed = [];
-    fakeGoogle({ ana: 0.6, ben: 0.2 });
     await main(["pick", "--for", "image", "--json"]);
-    expect(JSON.parse(printed[0]).candidates.map((c: { email: string; quotaLeft: number; limitedBy: string; resetsAt: string }) => [c.email, c.quotaLeft, c.limitedBy, c.resetsAt])).toEqual([
-      ["ben@example.com", 20, "Gemini Models, 5h", "2026-11-13T12:30:00Z"],
-      ["ana@example.com", 0, "Image generation", recorded.resetsAt],
+    const out = JSON.parse(printed[0]);
+    expect(out.rankedBy).toBe("image generation not run out, then not in use, then least recently used");
+    // ana is in use, but its image generation hasn't run out; ben's has.
+    expect(out.candidates.map((c: { email: string; imageLimitResetsAt: string | null }) => [c.email, c.imageLimitResetsAt])).toEqual([
+      ["ana@example.com", null],
+      ["ben@example.com", recorded.resetsAt],
     ]);
 
     printed = [];
-    await main(["quota", "ana", "--json"]);
-    expect(JSON.parse(printed[0])[0].groups.at(-1)).toMatchObject({
-      name: "Image generation",
-      left: 0,
-      windows: [{ window: "own limit", left: 0, resetsAt: recorded.resetsAt }],
-    });
+    await main(["pick", "--json"]);
+    expect(JSON.parse(printed[0]).candidates.map((c: { email: string }) => c.email)).toEqual(["ben@example.com", "ana@example.com"]);
   });
 
   test("a recorded image limit stops counting once it resets", async () => {
     const past = { resetsAt: "2026-01-01T00:00:00.000Z", recordedAt: "2025-12-31T19:00:00.000Z" };
-    writeFileSync(
-      join(home, ".agy-switch/accounts.json"),
-      JSON.stringify({ version: 1, accounts: [account("ana", { imageLimit: past }), account("ben")] }),
-    );
-    fakeGoogle({ ana: 0.6, ben: 0.2 });
+    saveAccounts([account("ben", { imageLimit: past }), account("dan", { imageLimit: soon() })]);
     await main(["pick", "--for", "image", "--json"]);
-    expect(JSON.parse(printed[0]).candidates.map((c: { email: string; quotaLeft: number }) => [c.email, c.quotaLeft])).toEqual([
-      ["ana@example.com", 60],
-      ["ben@example.com", 20],
+    expect(JSON.parse(printed[0]).candidates.map((c: { email: string; imageLimitResetsAt: string | null }) => [c.email, Boolean(c.imageLimitResetsAt)])).toEqual([
+      ["ben@example.com", false],
+      ["dan@example.com", true],
     ]);
   });
 
-  test("pick --for image still ranks accounts whose model list didn't come back, recorded limits included", async () => {
-    const soon = { resetsAt: new Date(Date.now() + 3_600_000).toISOString(), recordedAt: new Date().toISOString() };
-    writeFileSync(
-      join(home, ".agy-switch/accounts.json"),
-      JSON.stringify({ version: 1, accounts: [account("ana"), account("ben"), account("dan", { imageLimit: soon })] }),
-    );
-    fakeGoogle({ ana: 0.5, ben: 0.6, dan: 0.9 }, ["ben", "dan"]);
-    await main(["pick", "--for", "image", "--json"]);
-    expect(JSON.parse(printed[0]).candidates.map((c: { email: string; quotaLeft: number; limitedBy: string }) => [c.email, c.quotaLeft, c.limitedBy])).toEqual([
-      ["ben@example.com", 60, "Gemini Models, 5h"],
-      ["ana@example.com", 50, "Gemini Models, 5h"],
-      ["dan@example.com", 0, "Image generation"],
-    ]);
+  test("pick --for anything but image fails: there's no quota to rank by", async () => {
+    await main(["pick", "--for", "hydrogen", "--json"]);
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(printed[0]).error).toMatchObject({ code: "no_match", groups: ["Image generation"] });
   });
 
-  test("a recorded image limit stays out of list and the saved snapshot", async () => {
-    agyUses("ana");
-    await main(["ran-out", "image", "--resets-in", "2h", "--json"]);
-    printed = [];
-    fakeGoogle({ ana: 0.5, ben: 0.6 });
+  test("list shows when each account was last used and a recorded image limit, and no quota", async () => {
+    saveAccounts([account("ana", { lastUsedAt: "2026-12-01T00:00:00.000Z", imageLimit: soon() }), account("ben")]);
     await main(["list", "--json"]);
-    expect(JSON.parse(printed[0])[0]).toMatchObject({ email: "ana@example.com", quota: { left: 50, limitedBy: "Gemini Models, 5h" } });
-    const saved = JSON.parse(readFileSync(join(home, ".agy-switch/accounts.json"), "utf8")).accounts[0];
-    expect(saved.quota.models.map((b: { name: string }) => b.name)).toEqual(["gemini-5h", "3p-5h"]);
+    const [ana, ben] = JSON.parse(printed[0]);
+    expect(ana).toMatchObject({ email: "ana@example.com", lastUsedAt: "2026-12-01T00:00:00.000Z", active: { t3: true, agy: false } });
+    expect(ana.imageLimitResetsAt).toBeTruthy();
+    expect(ana).not.toHaveProperty("quota");
+    expect(ben).toMatchObject({ lastUsedAt: null, imageLimitResetsAt: null });
   });
 
   test("ran-out records the account it's given, and asks for one when T3 Code and the agy CLI use different accounts", async () => {
@@ -612,49 +533,6 @@ describe("commands", () => {
     expect(JSON.parse(printed[0]).error.code).toBe("usage");
     await main(["ran-out", "image", "--resets-in", "soon", "--json"]);
     expect(JSON.parse(printed[1]).error.message).toBe("--resets-in takes the wait from the failed call, such as --resets-in 4h57m19s.");
-  });
-
-  test("pick --for image ranks by the Gemini Models limits that image generation shares", async () => {
-    fakeGoogle({ ana: 0.2, ben: 0.6 });
-    await main(["pick", "--for", "image", "--json"]);
-    const out = JSON.parse(printed[0]);
-    expect(out.rankedBy).toBe("Image generation");
-    expect(out.candidates.map((c: { email: string; quotaLeft: number; limitedBy: string }) => [c.email, c.quotaLeft, c.limitedBy])).toEqual([
-      ["ben@example.com", 60, "Gemini Models, 5h"],
-      ["ana@example.com", 20, "Gemini Models, 5h"],
-    ]);
-    expect(out.note).toStartWith("Google doesn't report image generation's own limit");
-  });
-
-  test("pick --for hydrogen ranks by Gemini Models, the group Hydrogen is in", async () => {
-    fakeGoogle({ ana: 0.2, ben: 0.6 });
-    await main(["pick", "--for", "hydrogen", "--json"]);
-    const out = JSON.parse(printed[0]);
-    expect(out.rankedBy).toBe("Gemini Models");
-    expect(out.candidates.map((c: { email: string }) => c.email)).toEqual(["ben@example.com", "ana@example.com"]);
-    expect(out.note).toBeUndefined();
-  });
-
-  test("list falls back to the last snapshot, and says how old it is, when Google can't be reached", async () => {
-    const snapshot = { name: "3p-5h", percentage: 40, reset_time: "", group: "Claude and GPT models", window: "5h" };
-    writeFileSync(
-      join(home, ".agy-switch/accounts.json"),
-      JSON.stringify({
-        version: 1,
-        accounts: [account("ana", { quota: { models: [snapshot] }, quotaCheckedAt: "2026-11-10T00:00:00.000Z" })],
-      }),
-    );
-    spyOn(globalThis, "fetch").mockImplementation((async () => {
-      throw new TypeError("offline");
-    }) as unknown as typeof fetch);
-
-    await main(["list", "--json"]);
-    expect(JSON.parse(printed[0])[0]).toMatchObject({
-      email: "ana@example.com",
-      quota: { left: 40, limitedBy: "Claude and GPT models, 5h" },
-      quotaError: "Couldn't reach Google. Check your internet connection.",
-      quotaCheckedAt: "2026-11-10T00:00:00.000Z",
-    });
   });
 
   test.skipIf(!macOS)("switch carries over the newest unexpired plugin OAuth keychain token and tracks refresh rotation", async () => {
