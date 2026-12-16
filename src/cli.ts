@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { login } from "./login.ts";
-import { agyTokenPath, harnessBinary, storePath, t3AcpRoot, t3SettingsPath, tildify } from "./paths.ts";
+import { agySlots, harnessBinary, storePath, t3AcpRoot, t3SettingsPath, tildify } from "./paths.ts";
 import { carryPluginOAuth } from "./plugin-auth.ts";
 import {
   REQUIRED_SCOPES,
@@ -630,7 +630,7 @@ function cmdDoctor({ flags }: Parsed) {
       name: "agy",
       ok: true,
       detail: active.agy
-        ? `Uses ${active.agy} (${process.platform === "darwin" ? "keychain, then " : ""}${tildify(agyTokenPath())})`
+        ? `Uses ${active.agy} (${process.platform === "darwin" ? "keychain, then " : ""}${tildify(agySlots()[0].tokenPath)})`
         : "Not using a saved account. Switch it with: agy-switch switch <account> --cli",
     },
   ];

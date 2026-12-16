@@ -247,6 +247,6 @@ different account without saying so.
 | :-- | :-- |
 | Saved accounts | `~/.agy-switch/accounts.json`, mode 0600 |
 | T3 Code sign-in, which its Gemini runs read | `~/.t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`. Where T3 Code's old Antigravity server left an `acp_token.json` beside it, agy-switch keeps that in step too |
-| agy CLI sign-in | On macOS, the keychain item `gemini`/`antigravity`, read first. Then `~/.gemini/antigravity-cli/antigravity-oauth-token` |
-| The first agy CLI sign-in agy-switch wrote over that isn't a saved account, such as the CLI's own login | `~/.agy-switch/agy-cli-keychain.bak`, mode 0600 |
+| agy CLI sign-in | On macOS, the keychain item `gemini`/`antigravity`, read first. Then `~/.gemini/antigravity-cli/antigravity-oauth-token`. While `~/.gemini/antigravity-unified-session` exists, which agy creates when you sign in with its newer unified sign-in, the CLI reads `antigravity-unified` and `antigravity-oauth-token-unified` instead. `switch --cli` writes both, because agy can go back to the original by itself |
+| The first agy CLI sign-in agy-switch wrote over that isn't a saved account, such as the CLI's own login | `~/.agy-switch/agy-cli-keychain.bak`, or `agy-cli-keychain-unified.bak` for the unified sign-in, mode 0600 |
 | What `add` signs in with | The Antigravity server bundled with T3 Code, or the file in `AGY_SWITCH_HARNESS` |

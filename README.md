@@ -113,13 +113,15 @@ changes anything. To fix one, add it again with `agy-switch add`.
 | :-- | :-- |
 | Saved accounts and their sign-in tokens | `~/.agy-switch/accounts.json`, readable only by you (mode 0600) |
 | T3 Code sign-in, which its Gemini runs read | `~/.t3/userdata/providers/antigravity/*/antigravity-acp/antigravity-oauth-token`. On macOS, set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on T3 Code's Antigravity provider in `~/.t3/userdata/settings.json` so it stays on this file instead of the shared keychain. Where T3 Code's old Antigravity server left an `acp_token.json` beside it, agy-switch keeps that in step too |
-| agy CLI sign-in | On macOS, the keychain item `gemini` / `antigravity`, which the CLI reads first. Then `~/.gemini/antigravity-cli/antigravity-oauth-token` |
+| agy CLI sign-in | On macOS, the keychain item `gemini` / `antigravity`, which the CLI reads first. Then `~/.gemini/antigravity-cli/antigravity-oauth-token`. While `~/.gemini/antigravity-unified-session` exists, which agy creates when you sign in with its newer unified sign-in, the CLI reads `antigravity-unified` and `antigravity-oauth-token-unified` instead. `switch --cli` writes both, because agy can go back to the original by itself |
 | Remote MCP plugin sign-ins | On macOS, `antigravity.plugins` keychain items (scoped per Google account), plus `plugin-secrets.json` where used. `switch` carries over the newest unexpired token to the target account |
 
 The first time agy-switch writes over a sign-in file, it keeps the old one beside
 it with a `.bak` ending. The first time it writes over a keychain sign-in that
 isn't one of your saved accounts, such as the agy CLI's own login, it keeps that
-one in `~/.agy-switch/agy-cli-keychain.bak`, readable only by you. To put it back:
+one in `~/.agy-switch/agy-cli-keychain.bak`, readable only by you. For the unified
+sign-in, the copy is `agy-cli-keychain-unified.bak` and the item is
+`antigravity-unified`. To put it back:
 
 ```sh
 printf 'add-generic-password -U -s gemini -a antigravity -w %s\n' "$(cat ~/.agy-switch/agy-cli-keychain.bak)" | security -i

@@ -3,9 +3,8 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join } from "node:path";
 import { readKeychain, writeKeychain } from "./keychain.ts";
 import {
-  AGY_KEYCHAIN,
-  agyKeychainBackupPath,
-  agyTokenPath,
+  AGY_KEYCHAIN_SERVICE,
+  agySlots,
   t3AcpRoot,
   t3AgyDir,
   t3AgyTokenPath,
@@ -56,10 +55,10 @@ function decodeAgySignIn(value: string): AgySignIn | null {
 }
 
 /** The agy CLI's keychain sign-in, or null when there's none or the keychain can't be read. */
-function readAgyKeychain(): AgySignIn | null {
+function readAgyKeychain(keychainAccount: string): AgySignIn | null {
   if (process.platform !== "darwin") return null;
   try {
-    const value = readKeychain(AGY_KEYCHAIN.service, AGY_KEYCHAIN.account);
+    const value = readKeychain(AGY_KEYCHAIN_SERVICE, keychainAccount);
     return value === null ? null : decodeAgySignIn(value);
   } catch {
     // The agy CLI falls back to its file when it can't read the keychain, and so does this.
@@ -76,7 +75,10 @@ export function activeAccounts(accounts: Account[]): { t3: string | null; agy: s
     (token && accounts.find((a) => a.acpToken.refresh_token === token)?.email) || null;
   const t3 = t3SignIns().map((s) => owner(s.refreshToken)).find(Boolean) ?? null;
   // The order the agy CLI reads them in: its keychain item, then its file.
-  const agy = owner(readAgyKeychain()?.token?.refresh_token ?? readJson<AgySignIn>(agyTokenPath())?.token?.refresh_token);
+  const [slot] = agySlots();
+  const agy = owner(
+    readAgyKeychain(slot.keychainAccount)?.token?.refresh_token ?? readJson<AgySignIn>(slot.tokenPath)?.token?.refresh_token,
+  );
   return { t3, agy };
 }
 
@@ -124,32 +126,34 @@ export function writeT3(account: Account, agyDirs: string[]): void {
 }
 
 /**
- * Write the account's sign-in where the `agy` CLI reads it: its keychain item
- * on macOS, then its token file. The keychain goes first because it's the
- * write that can fail, and then nothing was changed.
+ * Write the account's sign-in everywhere the `agy` CLI may read it, so the
+ * account stays when agy moves from one place to the other. The keychain goes
+ * first because it's the write that can fail, and the item agy reads now goes
+ * last, so after a failure agy still uses the account it had.
  */
 export function writeAgy(account: Account, saved: Account[]): void {
   const signIn = agySignIn(account);
+  const slots = agySlots();
   if (process.platform === "darwin") {
-    const { service, account: user } = AGY_KEYCHAIN;
     try {
-      // Keep the first sign-in this replaces that isn't a saved account, such as
-      // the CLI's own login, like writeSignInFile does for files. A saved one can
-      // be switched back to.
-      const replaced = readKeychain(service, user);
-      const holder = replaced === null ? undefined : decodeAgySignIn(replaced)?.token?.refresh_token;
-      const bak = agyKeychainBackupPath();
-      if (replaced !== null && !saved.some((a) => a.acpToken.refresh_token === holder) && !existsSync(bak)) {
-        writeFileSync(bak, replaced, { mode: 0o600 });
+      for (const { keychainAccount, keychainBackupPath: bak } of slots.toReversed()) {
+        // Keep the first sign-in this replaces that isn't a saved account, such as
+        // the CLI's own login, like writeSignInFile does for files. A saved one can
+        // be switched back to.
+        const replaced = readKeychain(AGY_KEYCHAIN_SERVICE, keychainAccount);
+        const holder = replaced === null ? undefined : decodeAgySignIn(replaced)?.token?.refresh_token;
+        if (replaced !== null && !saved.some((a) => a.acpToken.refresh_token === holder) && !existsSync(bak)) {
+          writeFileSync(bak, replaced, { mode: 0o600 });
+        }
+        writeKeychain(AGY_KEYCHAIN_SERVICE, keychainAccount, GO_KEYRING + Buffer.from(signIn).toString("base64"));
       }
-      writeKeychain(service, user, GO_KEYRING + Buffer.from(signIn).toString("base64"));
     } catch (err) {
       throw new Error(
-        `Couldn't write the agy CLI's sign-in to your keychain. Nothing was changed. Details: ${(err as Error).message}`,
+        `Couldn't write the agy CLI's sign-in to your keychain, so it still uses the account it had. Details: ${(err as Error).message}`,
       );
     }
   }
-  writeSignInFile(agyTokenPath(), signIn);
+  for (const { tokenPath } of slots) writeSignInFile(tokenPath, signIn);
 }
 
 type T3Settings = {

@@ -20,11 +20,39 @@ export const storePath = () => join(storeDir(), "accounts.json");
 /** The name of the agy CLI's token file, in whichever folder it keeps its data. */
 const AGY_TOKEN_FILE = "antigravity-oauth-token";
 
-/** The `agy` CLI's token file. It reads this when its keychain item holds no sign-in. */
-export const agyTokenPath = () => join(home(), ".gemini", "antigravity-cli", AGY_TOKEN_FILE);
+/** The `agy` CLI's original token file. With AGY_CLI_FORCE_FILE_TOKEN_STORAGE set, agy reads this one and nothing else. */
+const agyTokenPath = () => join(home(), ".gemini", "antigravity-cli", AGY_TOKEN_FILE);
 
-/** The `agy` CLI's sign-in in the macOS keychain, which it reads before its token file. */
-export const AGY_KEYCHAIN = { service: "gemini", account: "antigravity" } as const;
+/** The macOS keychain service the `agy` CLI keeps its sign-ins under. */
+export const AGY_KEYCHAIN_SERVICE = "gemini";
+
+/** agy leaves this empty file once you sign in with its unified sign-in, seen since 1.5.30. */
+const agyUnifiedMarkerPath = () => join(home(), ".gemini", "antigravity-unified-session");
+
+type AgySlot = {
+  keychainAccount: string;
+  tokenPath: string;
+  /** The first keychain sign-in agy-switch wrote over that isn't a saved account, such as the agy CLI's own login. */
+  keychainBackupPath: string;
+};
+
+const agySlot = (suffix: string): AgySlot => ({
+  keychainAccount: `antigravity${suffix}`,
+  tokenPath: `${agyTokenPath()}${suffix}`,
+  keychainBackupPath: join(storeDir(), `agy-cli-keychain${suffix}.bak`),
+});
+
+/**
+ * Where the `agy` CLI keeps its sign-in, the place it reads now first. Each is a
+ * keychain item, which agy reads first on macOS, and a token file. While its
+ * unified marker exists, agy reads a second place and ignores the original one,
+ * even when the second is empty. It can remove the marker itself and go back to
+ * the original. Tested 2026-12-16 with agy 1.5.32.
+ */
+export function agySlots(): [AgySlot, ...AgySlot[]] {
+  const original = agySlot("");
+  return existsSync(agyUnifiedMarkerPath()) ? [agySlot("-unified"), original] : [original];
+}
 
 /** The macOS keychain service where Antigravity stores user-scoped plugin OAuth tokens. */
 export const PLUGIN_KEYCHAIN_SERVICE = "antigravity.plugins";
@@ -41,9 +69,6 @@ export function antigravityConfigDir(): string {
 
 export const pluginSecretsPath = () => join(antigravityConfigDir(), "plugin-secrets.json");
 export const credentialUserScopePath = () => join(antigravityConfigDir(), "credential-user-scope");
-
-/** The first keychain sign-in agy-switch wrote over that isn't a saved account, such as the agy CLI's own login. */
-export const agyKeychainBackupPath = () => join(storeDir(), "agy-cli-keychain.bak");
 
 /** Where T3 Code keeps a profile for each Antigravity provider it has set up. */
 export const t3AcpRoot = () => join(home(), ".t3", "userdata", "providers", "antigravity");

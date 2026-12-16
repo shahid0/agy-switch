@@ -132,8 +132,8 @@ describe("commands", () => {
   };
   const goKeyring = (json: unknown) => `go-keyring-base64:${Buffer.from(JSON.stringify(json)).toString("base64")}`;
   /** The agy CLI's keychain sign-in, decoded the way go-keyring stores it. */
-  const agyKeychain = () => {
-    const value = readKeychain("gemini", "antigravity");
+  const agyKeychain = (item = "antigravity") => {
+    const value = readKeychain("gemini", item);
     expect(value).toStartWith("go-keyring-base64:");
     return JSON.parse(Buffer.from(value!.slice("go-keyring-base64:".length), "base64").toString("utf8"));
   };
@@ -372,6 +372,36 @@ describe("commands", () => {
     expect(statSync(bak).mode & 0o777).toBe(0o600);
   });
 
+  test("with agy's unified sign-in, current reads the place agy reads, and switch keeps both places on the same account", async () => {
+    mkdirSync(join(home, ".gemini"), { recursive: true });
+    writeFileSync(join(home, ".gemini/antigravity-unified-session"), "");
+    const unifiedFile = `${agyFile()}-unified`;
+    // What agy ignores now: the sign-in in its original file.
+    agyUses("ana");
+    await main(["current", "--json"]);
+    expect(JSON.parse(printed[0]).agy).toBeNull();
+
+    const ownLogin = goKeyring({ token: { refresh_token: "rt-own-login" }, auth_method: "consumer" });
+    if (macOS) writeKeychain("gemini", "antigravity-unified", ownLogin);
+    await main(["switch", "ben", "--cli", "--json"]);
+    expect(JSON.parse(printed[1]).previous).toEqual({ agy: null });
+    expect(holder(unifiedFile)).toBe("rt-ben");
+    expect(holder(agyFile())).toBe("rt-ben");
+    if (macOS) {
+      expect(agyKeychain("antigravity-unified").token.refresh_token).toBe("rt-ben");
+      expect(agyKeychain().token.refresh_token).toBe("rt-ben");
+      expect(readFileSync(join(home, ".agy-switch/agy-cli-keychain-unified.bak"), "utf8")).toBe(ownLogin);
+    }
+
+    await main(["current", "--json"]);
+    expect(JSON.parse(printed[2]).agy).toBe("ben@example.com");
+
+    // agy drops the marker itself when it goes back to the original place.
+    rmSync(join(home, ".gemini/antigravity-unified-session"));
+    await main(["current", "--json"]);
+    expect(JSON.parse(printed[3]).agy).toBe("ben@example.com");
+  });
+
   test.skipIf(!macOS)("switch keeps no copy of a saved account's keychain sign-in", async () => {
     await main(["switch", "ben", "--target", "agy", "--json"]);
     await main(["switch", "ana", "--target", "agy", "--json"]);
@@ -387,7 +417,7 @@ describe("commands", () => {
     await main(["switch", "ben", "--target", "both", "--json"]);
     expect(process.exitCode).toBe(1);
     expect(JSON.parse(printed[0]).error.message).toBe(
-      "Couldn't write the agy CLI's sign-in to your keychain. Nothing was changed. Details: The sign-in is too long for the keychain.",
+      "Couldn't write the agy CLI's sign-in to your keychain, so it still uses the account it had. Details: The sign-in is too long for the keychain.",
     );
     expect(readKeychain("gemini", "antigravity")).toBeNull();
     expect(existsSync(agyFile())).toBe(false);
